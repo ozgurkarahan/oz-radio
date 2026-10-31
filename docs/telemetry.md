@@ -90,8 +90,8 @@ let arrivals = events | where name == "oz_load"
     | distinct operation_Id;
 events | where name == "oz_media"
 | join kind=inner arrivals on operation_Id
-| extend attempt=toint(customDimensions.attempt), sample=toint(customDimensions.sample)
-| summarize arg_max(sample, *) by operation_Id, attempt
+| extend attempt=toint(customDimensions.attempt), snapshot_ordinal=toint(customDimensions["sample"])
+| summarize arg_max(snapshot_ordinal, *) by operation_Id, attempt
 | summarize attempts=count(), active_minutes=sum(todouble(customDimensions.active_s))/60.0,
     completed=countif(tostring(customDimensions.completed) == "true"),
     incomplete_observation=countif(tostring(customDimensions.phase) != "end")
