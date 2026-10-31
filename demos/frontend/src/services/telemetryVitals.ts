@@ -1,5 +1,5 @@
 /**
- * The engine of the cookieless usage telemetry: six events, allow-listed fields, nothing that identifies a visitor.
+ * The engine of the cookieless usage telemetry: seven events, allow-listed fields, nothing that identifies a visitor.
  *
  * telemetry.ts is the small facade the app imports. THIS file is a separate chunk, downloaded only after telemetry was
  * switched on for the page load — never for a visitor it is off for, nor for one who signals Global Privacy Control or Do
@@ -18,8 +18,9 @@
  * whole story for the vitals.
  */
 import type { BootTelemetry } from './boot';
+import { createMediaObserver, type MediaHandle, type MediaEnd } from './telemetryMedia';
 
-export type TelemetryEvent = 'oz_load' | 'oz_vitals' | 'oz_first_value' | 'oz_demo' | 'oz_media_error' | 'oz_ui_error';
+export type TelemetryEvent = 'oz_load' | 'oz_vitals' | 'oz_first_value' | 'oz_demo' | 'oz_media_error' | 'oz_ui_error' | 'oz_media';
 
 export const DEMO_STAGES = ['tap', 'ws_open', 'rtc_connected', 'first_word', 'complete'] as const;
 export const DEMO_OUTCOMES = ['cap', 'stop', 'error', 'busy', 'limit', 'blocked', 'network'] as const;
@@ -49,6 +50,7 @@ const ROUTE_TEMPLATES: readonly (readonly [RegExp, string])[] = [
   [/^\/video$/, '/video'],
   [/^\/video\/library$/, '/video/library'],
   [/^\/sign-in$/, '/sign-in'],
+  [/^\/privacy\/?$/, '/privacy'],
 ];
 export const OTHER_ROUTE = 'other';
 export const TELEMETRY_ROUTES: readonly string[] = [...ROUTE_TEMPLATES.map(([, template]) => template), OTHER_ROUTE];
@@ -60,7 +62,7 @@ export function routeTemplate(pathname: string): string {
 }
 
 type Shape =
-  | 'ms' | 'seconds' | 'count' | 'cls' | 'bool' | 'code' | 'route' | 'domain' | 'campaign' | 'errorName' | 'frame'
+  | 'ms' | 'seconds' | 'playbackSeconds' | 'percent' | 'count' | 'cls' | 'bool' | 'code' | 'route' | 'domain' | 'campaign' | 'errorName' | 'frame'
   | readonly string[];
 
 /**
@@ -85,6 +87,11 @@ export const TELEMETRY_FIELDS: Readonly<Record<TelemetryEvent, Readonly<Record<s
   },
   oz_media_error: { kind: MEDIA_KINDS, media_error_code: 'code', recovered: 'bool', route: 'route' },
   oz_ui_error: { error_name: 'errorName', frame: 'frame', route: 'route' },
+  oz_media: {
+    category: ['podcast', 'video'], kind: MEDIA_KINDS, attempt: 'count', sample: 'count',
+    phase: ['start', 'checkpoint', 'end'], active_s: 'playbackSeconds', covered_pct: 'percent', duration_s: 'playbackSeconds',
+    ended: 'bool', completed: 'bool', reason: ['ended', 'stop', 'replaced', 'switch', 'error', 'pagehide'],
+  },
 };
 
 const MAX_MS = 3_600_000;
@@ -101,6 +108,8 @@ function cleanValue(shape: Shape, value: unknown): string | null {
   switch (shape) {
     case 'ms': return finite(value) && value <= MAX_MS ? String(Math.round(value / 10) * 10) : null;
     case 'seconds': return finite(value) && value <= MAX_MS / 1000 ? String(Math.round(value)) : null;
+    case 'playbackSeconds': return finite(value) && value <= 86400 ? String(Math.floor(value)) : null;
+    case 'percent': return finite(value) && value <= 100 ? String(Math.floor(value * 100) / 100) : null;
     case 'count': return finite(value) ? String(Math.min(MAX_COUNT, Math.round(value))) : null;
     case 'cls': return finite(value) && value <= 100 ? String(Math.round(value * 100) / 100) : null;
     case 'bool': return typeof value === 'boolean' ? String(value) : null;
@@ -181,10 +190,10 @@ function newPageLoadId(): string {
 
 /** A page load can only ever send this many events of a kind, and this many in all. */
 const EVENT_CAP: Readonly<Record<TelemetryEvent, number>> = {
-  oz_load: 1, oz_vitals: 1, oz_first_value: 1, oz_demo: 5, oz_media_error: 3, oz_ui_error: 5,
+  oz_load: 1, oz_vitals: 1, oz_first_value: 1, oz_demo: 5, oz_media_error: 3, oz_ui_error: 5, oz_media: 40,
 };
-const TOTAL_CAP = 20;
-const SDK_VERSION = 'oz-beacon:1';
+const TOTAL_CAP = 60;
+const SDK_VERSION = 'oz-beacon:2';
 /** Labels the events in a workspace shared with other sites. A constant, not a visitor's. */
 const CLOUD_ROLE = 'oz-radio';
 /** Home waits this long for its call to action before `oz_load` goes out without `first_cta_ms`. */
@@ -311,16 +320,39 @@ export function markHomeCta(entryKind: string, at: number): void {
 let taps = 0;
 let lastTapAt: number | undefined;
 let firstValueSent = false;
+let mediaObserver: ReturnType<typeof createMediaObserver> | null = null;
+
+export function bindMedia(handle: MediaHandle, element: HTMLMediaElement | null): void { mediaObserver?.bind(handle, element); }
+export function unregisterMedia(handle: MediaHandle): void { mediaObserver?.unregister(handle); }
+export function finishMedia(handle: MediaHandle, reason: MediaEnd): void { mediaObserver?.finish(handle, reason); }
+export function finishMediaFormat(category: MediaHandle['category'], kind: MediaHandle['kind'], reason: MediaEnd): void {
+  mediaObserver?.finishFormat(category, kind, reason);
+}
+
+export function discardMeasurements(): void {
+  mediaObserver?.discard();
+  attempt = null;
+  taps = 0;
+  lastTapAt = undefined;
+  firstValueSent = false;
+  if (loadTimer) clearTimeout(loadTimer);
+  loadTimer = null;
+  loadSent = true;
+  loadContext = null;
+  runAll(discardHandlers);
+}
+
+const discardHandlers: (() => void)[] = [];
 
 function noteTap(event: Event): void {
-  if (!event.isTrusted) return;
+  if (!event.isTrusted || isOptedOut()) return;
   taps += 1;
   lastTapAt = performance.now();
 }
 
 /** The first value the visitor got from this page load: audible audio, a video playing, or the avatar's first word. Once. */
 function reportFirstValue(kind: FirstValueKind, at: number): void {
-  if (firstValueSent) return;
+  if (firstValueSent || isOptedOut()) return;
   firstValueSent = true;
   track('oz_first_value', {
     kind,
@@ -346,7 +378,7 @@ let attempt: DemoAttempt | null = null;
 
 /** The visitor tapped Start (`tap`, a new attempt) and the stages after it: only ever forward. */
 export function trackDemoStage(stage: DemoStage, at: number): void {
-  if (!started) return;
+  if (!started || isOptedOut()) return;
   if (stage === 'tap') {
     trackDemoEnd(undefined, at); // an attempt still open here ended without an outcome of its own: the visitor started again
     attempt = { tapAt: at, stage: 'tap', questions: 0 };
@@ -528,6 +560,7 @@ function observeVitals(): void {
   if (drains[2]) cls = 0;
 
   let reported = false;
+  discardHandlers.push(() => { reported = true; });
   onPageHidden(() => {
     if (reported) return;
     reported = true;
@@ -561,6 +594,12 @@ const isAudible = (el: HTMLMediaElement): boolean => !el.muted && el.volume > 0;
 function observeMedia(): void {
   const incidents = new Map<HTMLMediaElement, Incident>();
   const stalls = new Map<HTMLMediaElement, ReturnType<typeof setTimeout>>();
+  discardHandlers.push(() => {
+    for (const incident of incidents.values()) clearTimeout(incident.timer);
+    for (const timer of stalls.values()) clearTimeout(timer);
+    incidents.clear();
+    stalls.clear();
+  });
 
   const finish = (el: HTMLMediaElement, recovered: boolean): void => {
     const incident = incidents.get(el);
@@ -576,7 +615,7 @@ function observeMedia(): void {
   };
 
   const begin = (el: HTMLMediaElement, code: number): void => {
-    if (incidents.has(el) || el.srcObject) return; // the avatar's stream is the demo's business
+    if (isOptedOut() || incidents.has(el) || el.srcObject || !mediaObserver?.isMeasured(el)) return;
     incidents.set(el, { code, timer: setTimeout(() => finish(el, false), RECOVERY_MS) });
   };
 
@@ -593,14 +632,14 @@ function observeMedia(): void {
     clearStall(el);
     finish(el, true);
     // The avatar's stream (a MediaStream, not a file) reports its own first word through the demo.
-    if (!el.srcObject && (el instanceof HTMLVideoElement || isAudible(el))) {
+    if (!el.srcObject && mediaObserver?.isMeasured(el) && (el instanceof HTMLVideoElement || isAudible(el))) {
       reportFirstValue(el instanceof HTMLVideoElement ? 'video' : 'audio', performance.now());
     }
   };
 
   const onWaiting = (event: Event): void => {
     const el = mediaOf(event);
-    if (!el || el.paused || stalls.has(el)) return;
+    if (!el || isOptedOut() || !mediaObserver?.isMeasured(el) || el.paused || stalls.has(el)) return;
     stalls.set(el, setTimeout(() => {
       stalls.delete(el);
       if (!el.paused && !el.ended && el.readyState < HAVE_FUTURE_DATA) begin(el, STALL_CODE);
@@ -618,7 +657,7 @@ function observeMedia(): void {
   // An audio element that was muted when it started and is unmuted while it plays has now delivered its first sound.
   const onVolumeChange = (event: Event): void => {
     const el = mediaOf(event);
-    if (el && !el.srcObject && !el.paused && !(el instanceof HTMLVideoElement) && isAudible(el)) reportFirstValue('audio', performance.now());
+    if (el && !el.srcObject && mediaObserver?.isMeasured(el) && !el.paused && !(el instanceof HTMLVideoElement) && isAudible(el)) reportFirstValue('audio', performance.now());
   };
 
   const onStop = (event: Event): void => {
@@ -665,6 +704,9 @@ export function start(config: BootTelemetry, optedOut: () => boolean): void {
   onPageHidden(sendLoad);
   unloadHandlers.push(() => trackDemoEnd(undefined, performance.now()));
   observeVitals();
+  mediaObserver = createMediaObserver((props) => track('oz_media', props), () => !isOptedOut());
+  onPageHidden(() => mediaObserver?.checkpoint());
+  unloadHandlers.push(() => mediaObserver?.endPage());
   observeMedia();
 
   // Home waits for its call to action (`first_cta_ms`); every other page reports at once.

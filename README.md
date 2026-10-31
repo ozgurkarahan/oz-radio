@@ -126,7 +126,7 @@ The deployed app uses a **hybrid exposure** model, enforced by the backend (defa
   ≤ 2× slides narrations (max 40), 1 s rate limit, same-origin check, settings fixed server-side.
 - Daily budget is durable (Cosmos, survives restarts/scale-to-zero, fails closed); worst case ≈ `DEMO_DAILY_MINUTES` (60) avatar-minutes/day.
   Details: [docs/live-demo.md](docs/live-demo.md).
-- **Telemetry (off by default):** a cookieless telemetry module ships disabled (`TELEMETRY_ENABLED`).
+- **Telemetry (off by default):** cookieless activation, playback duration and completion measurement is gated by `TELEMETRY_ENABLED`. The same-origin `/privacy` page explains the events and offers an immediate opt-out without stopping playback. See [measurement definitions and reporting queries](docs/telemetry.md).
 
 > ⚠️ **Cost warning** — live avatar streaming and batch avatar synthesis are billed by Azure AI Speech **per minute of video**, and GPT-4.1 / embeddings are billed per token. Keep the allowlist small, keep the session limits low, and set `BUDGET_CONTACT_EMAILS` so the Bicep templates provision a **budget alert** (see [Azure Deployment](#️-azure-deployment)). Production runs one warm replica (`MIN_REPLICAS=1`: about $47/month at idle rates, up to about $158/month if never idle, so raise `BUDGET_AMOUNT` with it). The template default, `MIN_REPLICAS=0`, scales to zero and keeps idle cost near zero; see [infra/README.md](infra/README.md#always-on-min_replicas).
 

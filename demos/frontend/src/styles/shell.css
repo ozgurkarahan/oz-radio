@@ -327,6 +327,20 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.privacy-page > section {
+  max-width: 75ch;
+  margin-block: var(--sp-6);
+}
+
+.privacy-page p,
+.privacy-page ul {
+  margin-block: var(--sp-4);
+}
+
+.privacy-page li + li {
+  margin-top: var(--sp-2);
+}
+
 .site-footer__inner {
   display: flex;
   flex-wrap: wrap;

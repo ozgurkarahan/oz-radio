@@ -1,4 +1,4 @@
-import { matchPath, useLocation } from 'react-router-dom';
+import { Link, matchPath, useLocation } from 'react-router-dom';
 
 /** The presenter screens keep the whole viewport for the slide and the avatar: no footer there. */
 const PRESENTER_PATHS = ['/live', '/decks/:deckId/present', '/playlists/:playlistId'];
@@ -34,6 +34,7 @@ export default function SiteFooter() {
     <footer className="site-footer">
       <div className="container site-footer__inner">
         <p className="site-footer__note">Oz Radio is a personal open-source sample, not a Microsoft product.</p>
+        <Link className="site-footer__link" to="/privacy">Privacy and measurement</Link>
         <a className="site-footer__link" href={SITE_VOICE_URL}>
           ozgurkarahan.com<span aria-hidden="true"> ↗</span>
         </a>

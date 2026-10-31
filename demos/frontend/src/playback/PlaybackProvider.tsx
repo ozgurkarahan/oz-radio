@@ -205,6 +205,7 @@ const RootRadio = memo(function RootRadio({ episode, radioRef, ...handlers }: Ro
       ref={radioRef}
       tone="stage"
       episodeKey={episode.jobId}
+      measurePlayback={item.published !== false}
       src={episode.src}
       title={recordingTitle(item.title)}
       language={item.language}

@@ -1,8 +1,8 @@
 /**
  * Cookieless usage telemetry — the small part the app imports. Ships dark.
  *
- * Six events (oz_load, oz_vitals, oz_first_value, oz_demo, oz_media_error, oz_ui_error), allow-listed fields, nothing that
- * identifies a visitor: no cookies, no storage, one random page-load id kept in memory (see telemetryVitals.ts, the engine).
+ * Seven events, allow-listed fields, nothing that identifies a visitor: no cookies or stored tracking IDs,
+ * one random page-load id kept in memory (see telemetryVitals.ts, the engine). Only the opt-out preference is stored.
  *
  * Off unless ALL of these hold: the boot block says `telemetry.enabled` (the server flag TELEMETRY_ENABLED plus a valid
  * Application Insights connection string), the browser sends no Global Privacy Control and no Do Not Track, and the
@@ -11,6 +11,8 @@
  */
 import { readBoot, type BootTelemetry } from './boot';
 import type { DemoOutcomeValue, DemoStage, TelemetryEvent } from './telemetryVitals';
+import type { MediaHandle, MediaEnd } from './telemetryMedia';
+export type { MediaHandle } from './telemetryMedia';
 
 /** The opt-out key a visitor sets in this origin's localStorage (the same key as the portfolio's). */
 export const OPT_OUT_KEY = 'site-analytics-opt-out';
@@ -40,14 +42,55 @@ export function optedOut(): boolean {
 type Api = Pick<
   typeof import('./telemetryVitals'),
   'track' | 'markHomeCta' | 'trackDemoStage' | 'trackDemoIce' | 'trackDemoQuestion' | 'trackDemoEnd' | 'reportUiError'
+  | 'bindMedia' | 'unregisterMedia' | 'finishMedia' | 'finishMediaFormat' | 'discardMeasurements'
 >;
 
 let engine: Api | null = null;
 /** Calls made while the engine downloads; null when telemetry is off (nothing is kept) or once the engine runs. */
 let waiting: (() => void)[] | null = null;
 const MAX_WAITING = 40;
+const registeredMedia = new Map<MediaHandle, HTMLMediaElement>();
+export const PREFERENCE_EVENT = 'oz-measurement-preference';
+let preferenceListenerInstalled = false;
+let forcedOff = false;
+
+export function measurementOptedOut(): boolean { return forcedOff || optedOut(); }
+
+/** Storage errors must be shown by the caller; a failed save remains opted out. */
+export function setMeasurementEnabled(enabled: boolean): void {
+  if (enabled && browserSignal()) throw new Error('Your browser privacy signal keeps measurement off.');
+  forcedOff = true;
+  waiting = waiting ? [] : null;
+  engine?.discardMeasurements();
+  try {
+    window.localStorage.setItem(OPT_OUT_KEY, enabled ? '0' : '1');
+    forcedOff = false;
+  } catch {
+    window.dispatchEvent(new Event(PREFERENCE_EVENT));
+    throw new Error('Unable to save your preference. Measurement remains off in this tab.');
+  }
+  window.dispatchEvent(new Event(PREFERENCE_EVENT));
+  if (enabled) initTelemetry();
+}
+
+export function bindMedia(handle: MediaHandle, element: HTMLMediaElement | null): void {
+  if (element) registeredMedia.set(handle, element);
+  else registeredMedia.delete(handle);
+  if (engine) engine.bindMedia(handle, element);
+}
+
+export function unregisterMedia(handle: MediaHandle): void {
+  registeredMedia.delete(handle);
+  engine?.unregisterMedia(handle);
+}
+
+export function finishMedia(handle: MediaHandle, reason: MediaEnd): void { engine?.finishMedia(handle, reason); }
+export function finishMediaFormat(category: MediaHandle['category'], kind: MediaHandle['kind'], reason: MediaEnd): void {
+  engine?.finishMediaFormat(category, kind, reason);
+}
 
 function call<K extends keyof Api>(name: K, ...args: Parameters<Api[K]>): void {
+  if (measurementOptedOut()) return;
   if (engine) {
     try {
       (engine[name] as (...rest: unknown[]) => void)(...args);
@@ -64,19 +107,32 @@ export function isTelemetryActive(): boolean {
 
 /**
  * Switches telemetry on when the boot block enables it and the visitor has not opted out; otherwise does nothing at all
- * (no listener, no download). Call it once, as early as possible.
+ * (no measurement observer or download). A storage listener synchronizes privacy choices. Call once, as early as possible.
  */
 export function initTelemetry(config: BootTelemetry | undefined = readBoot()?.telemetry): void {
   if (engine || waiting || !config || config.enabled !== true || !config.ingestion || !config.ikey) return;
-  if (typeof window === 'undefined' || optedOut()) return;
+  if (typeof window === 'undefined') return;
+  if (!preferenceListenerInstalled) {
+    preferenceListenerInstalled = true;
+    window.addEventListener('storage', (event) => {
+      if (event.key !== OPT_OUT_KEY && event.key !== null) return;
+      waiting = waiting ? [] : null;
+      engine?.discardMeasurements();
+      window.dispatchEvent(new Event(PREFERENCE_EVENT));
+      if (!measurementOptedOut()) initTelemetry(config);
+    });
+  }
+  if (measurementOptedOut()) return;
   waiting = [];
   // Uncaught errors and rejections are heard from now on; the engine decides which of them may be reported.
   window.addEventListener('error', (event) => reportUiError(event.error, 'window', { file: event.filename, line: event.lineno }));
   window.addEventListener('unhandledrejection', (event) => reportUiError(event.reason, 'window'));
   import('./telemetryVitals')
     .then((module) => {
-      module.start(config, optedOut);
+      if (measurementOptedOut()) { waiting = null; return; }
+      module.start(config, measurementOptedOut);
       engine = module;
+      for (const [handle, element] of registeredMedia) module.bindMedia(handle, element);
       const pending = waiting ?? [];
       waiting = null;
       for (const run of pending) run();

@@ -21,7 +21,7 @@ import { OPT_OUT_KEY } from '../demos/frontend/src/services/telemetry';
  *
  *  - off (no boot block, `enabled:false`, an invalid block): nothing is observed or sent, no listener, no chunk is downloaded;
  *  - on but the visitor says no (Global Privacy Control, Do Not Track, the opt-out key, unreadable storage): the same silence;
- *  - on: the six events carry allow-listed fields only, rounded, as templates and domains — never a question, an error
+ *  - on: the seven events carry allow-listed fields only, rounded, as templates and domains — never a question, an error
  *    message, a URL or an identifier; one in-memory page-load id; no cookie, no storage.
  *
  * `events()` re-validates every captured payload against an independent oracle (the shapes below), so a field that
@@ -49,6 +49,8 @@ interface Ev { name: TelemetryEvent; props: Record<string, string>; operationId:
 const SERIALIZED: Record<string, (value: string) => boolean> = {
   ms: (v) => /^\d+$/.test(v) && Number(v) % 10 === 0,
   seconds: (v) => /^\d+$/.test(v),
+  playbackSeconds: (v) => /^\d+$/.test(v) && Number(v) <= 86400,
+  percent: (v) => /^\d+(\.\d{1,2})?$/.test(v) && Number(v) <= 100,
   count: (v) => /^\d{1,2}$/.test(v),
   cls: (v) => /^\d+(\.\d{1,2})?$/.test(v),
   bool: (v) => v === 'true' || v === 'false',
@@ -78,7 +80,7 @@ function parseCall(call: BeaconCall): Ev {
   expect(Object.keys(envelope.data.baseData).sort()).toEqual(['name', 'properties', 'ver']);
   const name = envelope.data.baseData.name as TelemetryEvent;
   const fields = TELEMETRY_FIELDS[name];
-  expect(fields, `${name} is one of the six events`).toBeTruthy();
+  expect(fields, `${name} is one of the seven events`).toBeTruthy();
   const props = envelope.data.baseData.properties as Record<string, string>;
   expect(Object.keys(props).length, `${name} sends something`).toBeGreaterThan(0);
   for (const [key, value] of Object.entries(props)) {
@@ -172,8 +174,8 @@ async function noCookiesOrStorage(page: Page) {
 // Part A — the contract, in Node
 // ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
 test.describe('contract (node)', () => {
-  test('the six events and their exact field lists', () => {
-    expect(Object.keys(TELEMETRY_FIELDS)).toEqual(['oz_load', 'oz_vitals', 'oz_first_value', 'oz_demo', 'oz_media_error', 'oz_ui_error']);
+  test('the seven events and their exact field lists', () => {
+    expect(Object.keys(TELEMETRY_FIELDS)).toEqual(['oz_load', 'oz_vitals', 'oz_first_value', 'oz_demo', 'oz_media_error', 'oz_ui_error', 'oz_media']);
     expect(Object.keys(TELEMETRY_FIELDS.oz_load)).toEqual([
       'route', 'referrer', ...UTM_KEYS, 'ttfb_ms', 'first_cta_ms', 'cta_changed', 'server_cold',
     ]);
@@ -184,6 +186,9 @@ test.describe('contract (node)', () => {
     ]);
     expect(Object.keys(TELEMETRY_FIELDS.oz_media_error)).toEqual(['kind', 'media_error_code', 'recovered', 'route']);
     expect(Object.keys(TELEMETRY_FIELDS.oz_ui_error)).toEqual(['error_name', 'frame', 'route']);
+    expect(Object.keys(TELEMETRY_FIELDS.oz_media)).toEqual([
+      'category', 'kind', 'attempt', 'sample', 'phase', 'active_s', 'covered_pct', 'duration_s', 'ended', 'completed', 'reason',
+    ]);
     expect([...DEMO_STAGES]).toEqual(['tap', 'ws_open', 'rtc_connected', 'first_word', 'complete']);
     expect([...DEMO_OUTCOMES]).toEqual(['cap', 'stop', 'error', 'busy', 'limit', 'blocked', 'network']);
     expect([...FIRST_VALUE_KINDS]).toEqual(['audio', 'video', 'avatar']);
@@ -552,6 +557,136 @@ test.describe('oz_vitals', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await w.next('oz_vitals');
+  });
+});
+
+test.describe('playback usage and same-origin privacy', () => {
+  test.skip(mockedMediaUnavailable, MOCKED_MEDIA_REASON);
+
+  async function listen(page: Page, title = 'Agents on air') {
+    const w = await watch(page);
+    await mockApi(page, 'visitor', { podcastV2: true });
+    await mockBoot(page, { telemetry: ON });
+    await page.goto('/podcast/library');
+    await page.getByTestId('library-item').filter({ hasText: title }).getByRole('button', { name: `Listen to ${title}` }).click();
+    await w.next('oz_media');
+    return w;
+  }
+
+  test('natural audio completion survives StrictMode and synchronous queue advancement', async ({ page }) => {
+    const w = await listen(page, 'Safety minute');
+    await expect.poll(async () => (await w.named('oz_media')).some(e => e.props.completed === 'true'), { timeout: 20_000 }).toBe(true);
+    const completed = (await w.named('oz_media')).find(e => e.props.completed === 'true')!;
+    expect(completed.props).toMatchObject({ category: 'podcast', kind: 'audio', phase: 'end', ended: 'true', reason: 'ended' });
+    expect(Number(completed.props.covered_pct)).toBeGreaterThanOrEqual(90);
+    expect(Number(completed.props.active_s)).toBeGreaterThanOrEqual(5);
+    expect(Number(completed.props.active_s)).toBeLessThanOrEqual(7);
+    expect(await w.raw()).not.toMatch(/pod-3|safety-minute|Safety minute|\.wav/);
+  });
+
+  test('seeking to the end is not completion', async ({ page }) => {
+    const w = await listen(page);
+    await page.getByTestId('radio-audio').evaluate((a: HTMLAudioElement) => { a.currentTime = a.duration - 0.5; });
+    await expect.poll(async () => (await w.named('oz_media')).some(e => e.props.reason === 'ended')).toBe(true);
+    const end = (await w.named('oz_media')).find(e => e.props.reason === 'ended')!;
+    expect(end.props.completed).toBe('false');
+    expect(Number(end.props.covered_pct)).toBeLessThan(20);
+    expect(Number(end.props.active_s)).toBeLessThan(6);
+  });
+
+  test('cross-tab opt-out and opt-in discard history without interrupting audio', async ({ page, context }) => {
+    const w = await listen(page);
+    const privacy = await context.newPage();
+    await mockApi(privacy, 'visitor');
+    await mockBoot(privacy, { telemetry: ON });
+    await privacy.route(`${INGESTION}/**`, route => route.fulfill({ status: 204, body: '' }));
+    await privacy.goto('/privacy');
+    await privacy.getByRole('button', { name: 'Turn measurement off' }).click();
+    const before = (await w.calls()).length;
+    const audio = page.getByTestId('radio-audio');
+    const time = await audio.evaluate((a: HTMLAudioElement) => a.currentTime);
+    await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime)).toBeGreaterThan(time + 2);
+    expect(await audio.evaluate((a: HTMLAudioElement) => a.paused)).toBe(false);
+    expect((await w.calls()).length).toBe(before);
+    await privacy.getByRole('button', { name: 'Turn measurement on' }).click();
+    await expect.poll(async () => (await w.named('oz_media')).filter(e => e.props.phase === 'start').length).toBe(2);
+    const fresh = (await w.named('oz_media')).filter(e => e.props.phase === 'start')[1];
+    expect(Number(fresh.props.covered_pct)).toBeLessThan(10);
+    expect(Number(fresh.props.active_s)).toBeLessThan(2);
+    await privacy.close();
+  });
+
+  test('privacy browser signal cannot be overridden', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'globalPrivacyControl', { get: () => true }));
+    const w = await openHome(page, '/privacy');
+    await expect(page.getByTestId('measurement-toggle')).toBeDisabled();
+    await expect(page.getByTestId('measurement-status')).toContainText('Global Privacy Control');
+    await expectSilence(page, w);
+  });
+
+  test('storage failures are visible and leave this tab opted out', async ({ page }) => {
+    const w = await openHome(page, '/privacy');
+    await w.next('oz_load');
+    await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error('denied'); }; });
+    await page.getByTestId('measurement-toggle').click();
+    await expect(page.getByRole('alert')).toContainText('Unable to save your preference');
+    await expect(page.getByTestId('measurement-status')).toContainText('Measurement is off');
+    const before = (await w.calls()).length;
+    await w.hide();
+    expect((await w.calls()).length).toBe(before);
+  });
+
+  test('narrated video records actual completion', async ({ page }) => {
+    const w = await watch(page);
+    await mockApi(page, 'visitor');
+    await page.route('**/media/vid-1.mp4', route => fulfillMedia(route, MEDIA.mp4));
+    await mockBoot(page, { telemetry: ON });
+    await page.goto('/video/library');
+    await page.getByTestId('library-item').first().getByRole('button', { name: /^Play / }).click();
+    await expect.poll(async () => (await w.named('oz_media')).some(e => e.props.completed === 'true'), { timeout: (MEDIA.mp4.durationSec + 10) * 1000 }).toBe(true);
+    const end = (await w.named('oz_media')).find(e => e.props.completed === 'true')!;
+    expect(end.props).toMatchObject({ category: 'video', kind: 'video', ended: 'true' });
+    expect(Number(end.props.covered_pct)).toBeGreaterThanOrEqual(90);
+  });
+
+  test('bounded snapshots reserve terminal capacity for eight attempts', async ({ page }) => {
+    await openHome(page, '/', { enabled: false });
+    const snapshots = await page.evaluate(async () => {
+      // Exercise the DOM observer deterministically; natural completion is covered separately using real media.
+      const { createMediaObserver } = await import('/src/services/telemetryMedia.ts');
+      const results: Record<string, unknown>[] = [];
+      const observer = createMediaObserver((props: Record<string, unknown>) => results.push(props), () => true);
+      const element = document.createElement('audio');
+      document.body.append(element);
+      let position = 0, clock = 0, ended = false;
+      Object.defineProperties(element, {
+        currentTime: { get: () => position }, duration: { get: () => 100 },
+        paused: { get: () => false }, readyState: { get: () => 4 }, ended: { get: () => ended },
+      });
+      const original = performance.now;
+      performance.now = () => clock;
+      try {
+        for (let i = 0; i < 10; i++) {
+          position = 0; ended = false;
+          const handle = { category: 'podcast', kind: 'audio' };
+          observer.bind(handle, element);
+          element.dispatchEvent(new Event('playing'));
+          clock += 1000; position = 1;
+          element.dispatchEvent(new Event('timeupdate'));
+          for (let j = 0; j < 10; j++) observer.checkpoint();
+          clock += 99000; position = 100; ended = true;
+          element.dispatchEvent(new Event('ended'));
+          observer.unregister(handle);
+        }
+      } finally {
+        performance.now = original;
+        element.remove();
+      }
+      return results;
+    });
+    expect(snapshots).toHaveLength(40);
+    expect(snapshots.filter(e => e.phase === 'end')).toHaveLength(8);
+    expect(snapshots.filter(e => e.phase === 'end').every(e => e.sample === 5 && e.completed === true)).toBe(true);
   });
 });
 

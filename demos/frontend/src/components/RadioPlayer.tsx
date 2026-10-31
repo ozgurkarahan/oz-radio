@@ -43,6 +43,7 @@ import {
   type MediaMetadataInit, type MediaSessionHandlers,
 } from '../playback/mediaSession';
 import { progressStore } from '../playback/progress';
+import { useMediaTelemetry } from '../playback/useMediaTelemetry';
 import '../styles/shared/radio-player.css';
 
 // ---- Public API -----------------------------------------------------------
@@ -111,6 +112,7 @@ export interface RadioPlayerProps {
   level?: string | null;
   /** Load the cover image only once the episode has played (slow connections: the audio gets the bandwidth first). */
   deferCover?: boolean;
+  measurePlayback?: boolean;
 }
 
 export type RadioState =
@@ -1123,6 +1125,13 @@ export const RadioPlayer = forwardRef<RadioPlayerHandle, RadioPlayerProps>(funct
   // Polite status region: state transitions only — never the per-speaker status line, which would talk over the audio.
   const ended = duration > 0 && time >= duration - 0.5;
   const announcement = useTransitionAnnouncement(state === 'paused' && ended ? '' : ANNOUNCEMENTS[state] ?? '');
+  const measurementRef = useMediaTelemetry(
+    props.measurePlayback ? episodeKey : null, 'podcast', 'audio', state === 'error',
+  );
+  const measuredAudioRef = useCallback((element: HTMLAudioElement | null) => {
+    audioRef.current = element;
+    measurementRef(element);
+  }, [measurementRef]);
 
   // With `deferCover` the cover image is requested once the episode has played: the audio gets the bandwidth first.
   useEffect(() => { if (playing) setCoverArmed(true); }, [playing, episodeKey]);
@@ -1267,7 +1276,7 @@ export const RadioPlayer = forwardRef<RadioPlayerHandle, RadioPlayerProps>(funct
       onKeyDown={onRootKeyDown}
     >
       <audio
-        ref={audioRef}
+        ref={measuredAudioRef}
         src={effectiveSrc || undefined}
         preload="metadata"
         data-testid="radio-audio"

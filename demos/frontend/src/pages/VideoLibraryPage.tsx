@@ -18,6 +18,7 @@ import {
 } from '../playback/libraryStates';
 import { VideoBuffering, VideoProblem, VideoReconnecting, useVideoBuffering, useVideoRecovery } from '../playback/videoRecovery';
 import { useSuppressMiniPlayer } from '../playback/PlaybackProvider';
+import { useMediaTelemetry } from '../playback/useMediaTelemetry';
 import {
   Alert, Button, ButtonLink, Chip, EmptyState, EpisodeList, EpisodeRow, HostsMini, Modal, PageHeader, Spinner,
   buttonClass, episodeNumber, formatDate, formatDuration, recordingTitle, langAttr, languageName, pluralize,
@@ -242,6 +243,10 @@ export default function VideoLibraryPage() {
 
   // The app says so while the video has no frame to show yet (each refresh or video starts afresh).
   const buffering = useVideoBuffering(`${selected?.job_id ?? ''}:${recovery.generation}`);
+  const measurementRef = useMediaTelemetry(
+    selected?.published !== false ? selected?.job_id : null,
+    'video', audioOnly ? 'audio' : 'video', !audioOnly && recovery.fault === 'failed',
+  );
 
   // ---- Admin actions ------------------------------------------------------------------
   async function togglePublish(jobId: string, next: boolean) {
@@ -395,13 +400,14 @@ export default function VideoLibraryPage() {
             <div className="library-player__screen">
               {audioOnly && selected.audio_url ? (
                 <div className="library-player__status">
-                  <audio data-testid="library-audio" data-oz-media="audio" src={selected.audio_url} controls autoPlay />
+                  <audio ref={measurementRef} data-testid="library-audio" data-oz-media="audio" src={selected.audio_url} controls autoPlay />
                 </div>
               ) : (
                 <>
                   {selected.video_url && (
                     <video
                       key={`${selected.job_id}:${recovery.generation}`}
+                      ref={measurementRef}
                       hidden={recovery.fault !== null}
                       data-testid="library-player"
                       data-oz-media="video"

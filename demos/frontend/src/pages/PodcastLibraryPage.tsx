@@ -25,6 +25,8 @@ import {
   type OpenFailure,
 } from '../playback/libraryStates';
 import { VideoBuffering, VideoProblem, VideoReconnecting, useVideoBuffering, useVideoRecovery } from '../playback/videoRecovery';
+import { useMediaTelemetry } from '../playback/useMediaTelemetry';
+import { finishMediaFormat } from '../services/telemetry';
 import {
   Alert, Button, ButtonLink, Chip, EmptyState, EpisodeList, EpisodeRow, HostsMini, Modal, PageHeader, Spinner, Tabs,
   type HostLike, buttonClass, episodeNumber, formatDate, formatDuration, recordingTitle, langAttr, languageName, pluralize,
@@ -429,6 +431,14 @@ export default function PodcastLibraryPage() {
 
   // Watch: the app says so while the video has no frame to show yet (each rendition, refresh or episode starts afresh).
   const buffering = useVideoBuffering(`${selected?.job_id ?? ''}:${recovery.generation}:${mode}`);
+  const measurementRef = useMediaTelemetry(
+    mode === 'watch' && selected?.published !== false ? selected?.job_id : null,
+    'podcast', 'video', recovery.fault === 'failed',
+  );
+  const measuredVideoRef = useCallback((element: HTMLVideoElement | null) => {
+    videoRef.current = element;
+    measurementRef(element);
+  }, [measurementRef]);
 
   // Keep ?mode= in step with what is shown (fallback rendition, tab switches) without new entries.
   useEffect(() => {
@@ -481,6 +491,7 @@ export default function PodcastLibraryPage() {
   /** Watch ↔ Listen: pause the current medium and continue on the other at the same point of the conversation. */
   function switchMode(next: Mode) {
     if (!selected || next === mode || !available.includes(next)) return;
+    finishMediaFormat('podcast', mode === 'listen' ? 'audio' : 'video', 'switch');
     activeModeRef.current = next;
     if (mode === 'watch') {
       const wasPlaying = playIntentRef.current;
@@ -743,7 +754,7 @@ export default function PodcastLibraryPage() {
                   {videoSrc && (
                     <video
                       key={`${selected.job_id}:${recovery.generation}`}
-                      ref={videoRef}
+                      ref={measuredVideoRef}
                       hidden={recovery.fault !== null}
                       data-testid="library-player"
                       data-oz-media="video"
