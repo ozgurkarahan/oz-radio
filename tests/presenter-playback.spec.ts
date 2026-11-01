@@ -506,7 +506,7 @@ test.describe('Demo countdown (UI)', () => {
     await page.getByTestId('demo-start').click();
     await avatar.connected(page);
     // One Start tap presents from the slide on screen: no "Present this slide" for visitors.
-    await expect.poll(() => voice.ofType('demo.speak')).toEqual([{ type: 'demo.speak', slide: 1 }]);
+    await expect.poll(() => voice.ofType('demo.speak')).toEqual([{ type: 'demo.speak', slide: 1, request_id: expect.any(String) }]);
     await page.evaluate(() => (window as any).__ozRadioTest.playback()).then((s) => expect(s).toMatchObject({ kind: 'slide', chars: 130 }));
     voice.close(4408, 'time limit');
     const ended = page.getByTestId('demo-outcome');

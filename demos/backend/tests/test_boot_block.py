@@ -133,6 +133,7 @@ def test_boot_block_replaces_the_marker_with_the_live_decks(client, boot):
     assert data == {
         "v": 1, "ok": True,
         "demo": {"enabled": True, "session_seconds": 180, "qa": {"enabled": False, "max_questions": 2},
+                 "languages": ["en-US", "fr-FR", "es-ES", "ar-SA"],
                  "remaining_today": 20},
         "live_demo_decks": [{"deck_id": EN_ID, "language": "en-US", "title": EN_TITLE},
                             {"deck_id": FR_ID, "language": "fr-FR", "title": FR_TITLE}],
@@ -147,6 +148,7 @@ def test_boot_block_replaces_the_marker_with_the_live_decks(client, boot):
 def test_boot_block_compact_json_and_key_order(client, boot):
     _, body = boot_of(client.get("/"))
     assert body.startswith('{"v":1,"ok":true,"demo":{"enabled":true,"session_seconds":180,'
+                           '"languages":["en-US","fr-FR","es-ES","ar-SA"],'
                            '"qa":{"enabled":false,"max_questions":2},"remaining_today":20},"live_demo_decks":[')
     assert body.endswith('],"telemetry":{"enabled":false}}') and ", " not in body and ": " not in body
 
@@ -312,6 +314,7 @@ def test_t3_01_the_demo_off_is_ok_true_at_once_and_never_reads_the_store(client,
     data, _ = boot_of(client.get("/"))
     assert data == {"v": 1, "ok": True,
                     "demo": {"enabled": False, "session_seconds": 180, "qa": {"enabled": False, "max_questions": 2},
+                             "languages": ["en-US", "fr-FR", "es-ES", "ar-SA"],
                              "remaining_today": None},
                     "live_demo_decks": [], "telemetry": {"enabled": False}}
     assert boot.store.calls == 0 and boot.cache._last_start is None        # no Cosmos call, no refresh

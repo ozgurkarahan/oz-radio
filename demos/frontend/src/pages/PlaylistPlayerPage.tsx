@@ -11,9 +11,10 @@ import {
   DeckDetail, getDeck,
   PlaylistDetail, PlaylistProgress,
   getPlaylist, getProgress, postProgress, getOrCreateUserId,
-  DECK_VOICES, avatarForVoice, voiceForLanguage,
-  deckNeedsNotesTranslation, mergeDeckTranslations, presenterSlides, translateDeckNotes,
+  PRESENTER_VOICES as DECK_VOICES, avatarForVoice, voiceForLanguage,
+  presenterSlides,
 } from '../services/decksApi';
+import { useDeckNarration } from '../services/useDeckNarration';
 import { isPhotoAvatar, pickAvatarForGender, useAvatars } from '../services/avatars';
 import { useAuth } from '../services/auth';
 import { GatedPanel } from '../components/AuthGate';
@@ -157,17 +158,7 @@ function PathPlayer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playlist?.id, currentStep, started]);
 
-  // Fetch (and cache server-side) translated speaker notes for the selected language.
-  const translationRequested = React.useRef(new Set<string>());
-  useEffect(() => {
-    if (!deck || !deckNeedsNotesTranslation(deck, language)) return;
-    const key = `${deck.deck_id}|${language}`;
-    if (translationRequested.current.has(key)) return;
-    translationRequested.current.add(key);
-    translateDeckNotes(deck.deck_id, language)
-      .then((r) => setDeck((d) => (d && d.deck_id === r.deck_id ? mergeDeckTranslations(d, r.target_language, r.translated_notes) : d)))
-      .catch((e) => console.warn('Speaker notes translation failed:', e));
-  }, [deck, language]);
+  const narration = useDeckNarration(deck, language, true, setDeck);
 
   const recordProgress = useCallback(async (deckId: string, slideIndex: number) => {
     if (!playlistId) return;
@@ -344,9 +335,10 @@ function PathPlayer() {
             </Select>
           </Field>
 
-          <LanguageSelector value={language} onChange={onLanguageChange} variant="light" />
+          <LanguageSelector presenter value={language} onChange={onLanguageChange} variant="light" />
         </div>
       </section>
+      {narration.error && <Alert tone="error">{narration.error} <Button onClick={narration.retry}>Retry translation</Button></Alert>}
 
       {/* Start / Resume banner */}
       {!started && step && (
@@ -422,6 +414,8 @@ function PathPlayer() {
               autoStart={true}
               deckId={deck?.deck_id ?? deck?.id}
               mode={avatarMode}
+              narrationReady={narration.ready}
+              narrationError={narration.error}
             />
           </aside>
         </div>

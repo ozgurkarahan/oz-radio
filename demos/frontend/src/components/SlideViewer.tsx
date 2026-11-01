@@ -128,13 +128,16 @@ export default function SlideViewer({ presentation, currentSlide, onSlideChange,
 
   // Reset image state when slide changes
   useEffect(() => { setImgError(false); setImgLoaded(false); }, [currentSlide, slide?.image_url]);
+  useEffect(() => { onVideoPlayingChange?.(false); }, [presentation.id, currentSlide]);
 
   // Auto-play the video when the avatar triggers it during presentation mode
   useEffect(() => {
     if (autoPlayVideo && videoRef.current) {
-      setTimeout(() => videoRef.current?.play().catch(() => {}), 100);
+      const video = videoRef.current;
+      const timer = setTimeout(() => { if (video.isConnected) void video.play().catch(() => {}); }, 100);
+      return () => clearTimeout(timer);
     }
-  }, [autoPlayVideo, slide?.video_url]);
+  }, [autoPlayVideo, presentation.id, currentSlide, slide?.video_url]);
 
   if (!slide) return <p className="muted">No slides found.</p>;
 
@@ -165,14 +168,15 @@ export default function SlideViewer({ presentation, currentSlide, onSlideChange,
         {slide.video_url ? (
           <div className="media-frame__screen slide-viewer__screen--video">
             <video
+              key={`${presentation.id}-${currentSlide}`}
               ref={videoRef}
               src={slide.video_url}
               poster={slide.image_url}
               controls
               playsInline
-              onPlay={() => onVideoPlayingChange?.(true)}
-              onPause={() => onVideoPlayingChange?.(false)}
-              onEnded={() => onVideoPlayingChange?.(false)}
+              onPlay={(event) => { if (event.currentTarget === videoRef.current) onVideoPlayingChange?.(true); }}
+              onPause={(event) => { if (event.currentTarget === videoRef.current) onVideoPlayingChange?.(false); }}
+              onEnded={(event) => { if (event.currentTarget === videoRef.current) onVideoPlayingChange?.(false); }}
             />
           </div>
         ) : slide.image_url && !imgError ? (
@@ -242,7 +246,7 @@ export default function SlideViewer({ presentation, currentSlide, onSlideChange,
               Original language — translation not available yet
             </p>
           )}
-          <p className="slide-viewer__notes-text" data-testid="slide-notes-text" lang={notesLanguage}>{narration.text}</p>
+          <p className="slide-viewer__notes-text" data-testid="slide-notes-text" lang={notesLanguage} dir="auto">{narration.text}</p>
         </section>
       )}
     </div>

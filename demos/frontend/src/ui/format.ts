@@ -10,6 +10,9 @@ const LANGUAGE_NAMES: Record<string, string> = {
   'pt-BR': 'Português',
   'zh-CN': '中文',
   'ja-JP': '日本語',
+  'ar-SA': 'Arabic',
+  'ko-KR': 'Korean',
+  'kmr': 'Kurdish (Kurmanji)',
 };
 
 /** "fr-FR" → "Français"; unknown codes are returned unchanged. */

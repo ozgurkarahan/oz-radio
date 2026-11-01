@@ -21,18 +21,6 @@
   gap: var(--sp-2);
 }
 
-/* Phones: the live-demo controls are a bar fixed to the bottom (avatar-panel.css); keep the end of the page and
-   keyboard focus clear of it. --demo-dock-h is published by AvatarPanel while the bar exists. */
-@media (max-width: 960px) {
-  .page.presenter {
-    padding-bottom: calc(var(--sp-8) + var(--demo-dock-h, 0px));
-  }
-
-  html:root[data-demo-dock] {
-    scroll-padding-bottom: calc(var(--demo-dock-h, 0px) + var(--mini-player-h, 0px) + env(safe-area-inset-bottom, 0px));
-  }
-}
-
 /* ---------- Settings bar (avatar · voice · language) ---------- */
 .presenter-settings {
   display: flex;
@@ -104,6 +92,13 @@
   min-width: 0;
   padding-left: var(--sp-6);
   border-left: var(--bw) solid var(--c-line);
+}
+
+@media (min-width: 961px) {
+  .presenter-grid__rail {
+    position: sticky;
+    top: var(--sp-4);
+  }
 }
 
 @media (max-width: 1100px) {

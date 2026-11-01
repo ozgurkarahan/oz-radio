@@ -6,3 +6,12 @@
 .language-selector .field__select {
   min-width: 9.5rem;
 }
+
+.language-selector--presenter {
+  max-width: 100%;
+}
+
+.language-selector--presenter .field__select {
+  flex: 1;
+  min-width: 0;
+}

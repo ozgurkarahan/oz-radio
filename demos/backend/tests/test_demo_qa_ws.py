@@ -1582,7 +1582,7 @@ def test_frames_sent_while_the_avatar_connects_are_handled_once_it_is_up(proto):
     run = proto.run(scenario, gate=True)
     # in the order the browser sent them, after the session config
     assert run.azure.types() == ["session.update", "conversation.item.create", "response.create",
-                                 "session.avatar.connect", "response.cancel"]
+                                 "session.avatar.connect", "response.cancel", "output_audio_buffer.clear"]
     assert run.azure.spoken() == [NARRATION[0]]
 
 

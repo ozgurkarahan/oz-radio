@@ -77,6 +77,13 @@
   border-top: var(--bw) solid var(--c-line);
 }
 
+@media (min-width: 961px) {
+  .live-presenter__rail {
+    position: sticky;
+    top: var(--sp-4);
+  }
+}
+
 @media (max-width: 1180px) {
   .live-presenter {
     grid-template-columns: minmax(0, 1fr) 340px;

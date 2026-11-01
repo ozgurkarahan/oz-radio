@@ -7,6 +7,7 @@ import '../styles/shared/qa-chat.css';
 interface Props {
   presentationId: string;
   slideIndex: number;
+  language: string;
 }
 
 interface Message {
@@ -14,12 +15,20 @@ interface Message {
   text: string;
 }
 
-export default function QaChat({ presentationId, slideIndex }: Props) {
+export default function QaChat({ presentationId, slideIndex, language }: Props) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [history, setHistory] = useState<AgentChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const generation = useRef(0);
+  useEffect(() => {
+    ++generation.current;
+    setMessages([]);
+    setHistory([]);
+    setLoading(false);
+    return () => { ++generation.current; };
+  }, [presentationId, slideIndex, language]);
 
   useEffect(() => {
     const el = listRef.current;
@@ -34,21 +43,24 @@ export default function QaChat({ presentationId, slideIndex }: Props) {
     setMessages((prev) => [...prev, { role: 'user', text: question }]);
     setInput('');
     setLoading(true);
+    const request = generation.current;
 
     const newHistory: AgentChatMessage[] = [...history, { role: 'user', content: question }];
 
     try {
-      const res = await agentChat(newHistory, presentationId, slideIndex);
+      const res = await agentChat(newHistory, presentationId, slideIndex, language);
+      if (request !== generation.current) return;
       const reply = res.reply;
       setMessages((prev) => [...prev, { role: 'assistant', text: reply }]);
       setHistory([...newHistory, { role: 'assistant', content: reply }]);
     } catch {
+      if (request !== generation.current) return;
       setMessages((prev) => [
         ...prev,
         { role: 'assistant', text: "Sorry, I couldn't process your question. Please try again." },
       ]);
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   };
 
@@ -68,7 +80,7 @@ export default function QaChat({ presentationId, slideIndex }: Props) {
           messages.map((msg, i) => (
             <div key={i} className={`qa-chat__msg qa-chat__msg--${msg.role}`}>
               <span className="sr-only">{msg.role === 'user' ? 'You:' : 'Presenter:'}</span>
-              {msg.text}
+              <div lang={language} dir="auto">{msg.text}</div>
             </div>
           ))
         )}

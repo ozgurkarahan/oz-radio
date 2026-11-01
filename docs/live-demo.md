@@ -20,7 +20,7 @@ and it is **off by default**.
    `qa`, `remaining_today` and the live-demo decks, at most 20). Home therefore
    renders its final call to action on the first paint. The same facts come from
    `GET /api/demo/config` (anonymous) →
-   `{"enabled": bool, "session_seconds": int, "remaining_today"?: int, "qa": {"enabled": bool, "max_questions": int, "max_audio_seconds": int}}`
+   `{"enabled": bool, "session_seconds": int, "languages": ["en-US","fr-FR","es-ES","ar-SA"], "remaining_today"?: int, "qa": {"enabled": bool, "max_questions": int, "max_audio_seconds": int}}`
    (`session_seconds` is the effective cap: `DEMO_QA_SESSION_SECONDS` when demo
    Q&A is on, else `DEMO_SESSION_SECONDS`), which a page without the boot block uses.
 3. Where the demo can run, the visitor sees **Start the live demo** on Home,
@@ -31,18 +31,69 @@ and it is **off by default**.
    Home shows "N live sessions left today" beside the button. Visitors sign in
    only through the **Owner sign-in** text link; owner tools are marked
    *Sign-in required*.
-4. The browser opens `wss://<host>/ws/voice/demo?deck_id=<uuid>` and negotiates
+4. The browser opens `wss://<host>/ws/voice/demo?deck_id=<uuid>&language=<locale>` and negotiates
    WebRTC exactly like the admin flow, with relay-only ICE. **One tap on
    Start the live demo** connects and presents every slide in order (two taps
-   from Home). Visitors have no per-slide controls (admins keep **Present all**
-   and the per-slide controls); **Stop** ends the session at any time. After the
+   from Home). Visitors can navigate the slides; changing one during speech
+   interrupts the previous narration and presents the selected slide. Admins keep
+   **Present all** and **Speak slide**. **Stop** ends the session at any time,
+   including translation and connection. After the
    last slide, **Ask a question** (while questions are left) and **Finish demo**
    appear next to the time that is really left: the idle close (*Closes in 0:42
    unless you ask a question*) or, when it comes first, the session cap (*3:10 left
-   in this live session*). There is no avatar, voice or language picker and
-   no upload. When `DEMO_QA_ENABLED=true` the visitor can also **raise a hand** and
+   in this live session*). There is a language picker before Start, but no avatar
+   or voice picker and no upload. When `DEMO_QA_ENABLED=true` the visitor can also **raise a hand** and
    ask a spoken question, or type one in the same panel (see
    [Raise-hand Q&A](#raise-hand-qa)); otherwise there is no microphone at all.
+
+### Presentation language preparation
+
+The API and inline boot block advertise the four release languages. A new client
+does not show the public picker when an older backend omits this capability; an
+older client omitting `language` still uses the deck's source language. Signed-in
+presenters retain their other existing locales. Arabic uses native
+`ar-SA-ZariyahNeural` / `ar-SA-HamedNeural` voices, with Arabic Q&A invitations,
+refusals and auto-direction text. This does not change the prerecorded video or
+podcast voice catalogs.
+
+Choosing a public language alone starts no translation. Start validates the deck,
+locale and origin, obtains the existing session slot and durable quota admission,
+then sends `demo.preparing {language, remaining_ms}` if another language is
+requested. Narration, captions and Q&A use that language; slide art and visible
+slide text remain unchanged. Preparation consumes the same session clock:
+`demo.started.remaining_ms` is the time left, never a fresh allowance. During
+preparation one receive owner handles Stop/disconnect; the avatar proxy starts
+only after preparation succeeds. Failure reports `error.code =
+narration_preparation` and closes with 1011, with no original-language fallback.
+
+`services/presenter_narration.py` shares bounded translation and source-versioned
+caching between public demos, signed-in decks and Live uploads. Cache entries
+live under `narration_cache["demo:<locale>" | "presenter:<locale>"]` on the existing
+document and include a fingerprint of source language, effective narration and
+cache version. Notes take precedence; missing notes fall back to body/title
+(the public demo retains its existing combined title/body wording). Conditional
+ETag writes preserve concurrent flags, source edits and other translations.
+Anonymous deck DTOs never contain these caches or speaker notes.
+
+New public translation work accepts at most 40 slides, 2,000 characters per
+slide and 80,000 total input characters; translated output must also fit the
+2,000-character public narration bound. Oversize/incomplete output fails
+explicitly rather than truncating a new translation. Admin preparation accepts
+8,000 characters per slide and 200,000 total. At most three provider requests run
+per preparation, with a 15-second request timeout, no SDK retries and a 60-second
+overall translation timeout (the remaining demo deadline can be shorter).
+Duplicate requests share work within the current single-worker process; when the
+last waiter leaves, outstanding provider work is cancelled. This is not a
+cross-process job queue. Local Live uploads without Cosmos can translate but
+cannot persist the cache.
+
+**Kurmanji feasibility:** Northern Kurdish `kmr` appearing in a speech
+*translation text-target* table is not evidence of a supported synthesis voice
+or speech-recognition locale. Kurmanji remains a disabled, explicitly labelled
+option pending verified STT/TTS support and pronunciation validation. References:
+[Voice Live language support](https://learn.microsoft.com/azure/ai-services/speech-service/voice-live-language-support),
+[Speech language/voice tables](https://learn.microsoft.com/azure/ai-services/speech-service/language-support?tabs=tts),
+[HD voices](https://learn.microsoft.com/azure/ai-services/speech-service/high-definition-voices).
 
 ### Message flow
 
@@ -55,6 +106,7 @@ Browser                         Oz Radio backend                       Azure Voi
   |                               | slot taken (1013), daily or per-IP     |
   |                               | (4429), quota store down (4503)        |
   |<----------- accept -----------|                                        |
+  |<-- demo.preparing (optional) --| bounded target-language preparation    |
   |<-- demo.started {session_seconds, remaining_ms, narration_chars[],     |
   |     protocol: 2, slide_count, idle_close_seconds}                      |
   |                               |--- connect (managed identity) -------->|
@@ -64,13 +116,13 @@ Browser                         Oz Radio backend                       Azure Voi
   |<-- server SDP answer ---------|<---------------------------------------|
   |== WebRTC avatar video/audio (browser ⇄ Azure) =========================|
   |-- {"type":"demo.speak",       |  look up stored notes (→ body → title),|
-  |    "slide":n} --------------->|  truncate to 2,000 chars, then send:   |
+  |    "slide":n,"request_id":…} ->|  bounded prepared narration, then:    |
   |                               |--- conversation.item.create ---------->|
   |                               |--- response.create ------------------->|
   |<-- demo.speaking {chars,      |                                        |
   |     remaining, remaining_ms} -|                                        |
   |<-- response.* events ---------|<---------------------------------------|
-  |-- response.cancel ----------->|--------------------------------------->|
+  |-- response.cancel ----------->|--- cancel + output_audio_buffer.clear >|
   |<-- demo.caption (v2) ---------| the avatar's words, paced to its audio |
   |<-- demo.narration_complete ---| once, after the last slide (v2)        |
   |-- demo.activity (v2) -------->| the visitor is composing a question:   |
@@ -89,6 +141,13 @@ The narration messages are exactly what the admin frontend sends for a slide
 `input_text` item, then `response.create`), so lip-sync and timing behave the
 same.
 
+New clients correlate each narration with a bounded `request_id`, echoed as
+`response.metadata.narration_request_id`. Rapid manual navigation cancels the
+old turn and clears buffered audio, waits for quiet, then narrates only the
+latest selection. Late responses, captions and completions cannot restore the
+old slide. The action row stays outside the scrollable captions/Q&A content,
+with fixed phone controls and reserved page/keyboard-focus clearance.
+
 ### Message catalogue (protocol v2)
 
 Protocol v2 is additive: a `demo.started` without `protocol` is a v1 server, which
@@ -104,7 +163,7 @@ dropped silently. A frame is at most 32 KiB.
 | `demo.speak` | `slide` (int), optional `request_id` | the stored narration of that slide; at least 1 s between speaks; at most `min(40, 2 × slides)` (`speak_limit`); a slide without text → `empty_slide` |
 | `demo.finish` (v2) | — | the server closes with `4001` at once, even while the avatar is still being set up |
 | `demo.activity` (v2) | — | the visitor is composing a question after the narration (the *Ask a question* tap, focus or typing in the question field); the client sends at most one every 10 s. Honoured only after `demo.narration_complete` and while a question can still be asked (demo Q&A on, questions left), at most one per 5 s (the rest are ignored, never an error): it moves the idle deadline to now + 30 s. No reply (the new deadline arrives as `demo.idle`), never forwarded, never extends the session cap |
-| `response.cancel` | — | forwarded to Azure |
+| `response.cancel` | — | server forwards cancellation **and** clears buffered output audio; arbitrary public audio-buffer messages remain forbidden |
 | `qa.begin`, `qa.audio`, `qa.commit`, `qa.cancel`, `qa.resume` | as in [Raise-hand Q&A](#raise-hand-qa) | voice questions, handled by the backend, never forwarded |
 | `qa.ask_text` (v2) | `request_id`, `slide` (int), `text` (≤ 500 characters) | a typed question, never forwarded |
 
@@ -115,7 +174,8 @@ dropped silently. A frame is at most 32 KiB.
 
 | Message | Fields | Notes |
 |---|---|---|
-| `demo.started` | `session_seconds`, `remaining_ms`, `narration_chars[]`; v2: `protocol: 2`, `slide_count`, `idle_close_seconds` (30) | first message after accept |
+| `demo.preparing` | `language`, `remaining_ms` | optional, before avatar setup; Stop is available; does not restart the session clock |
+| `demo.started` | `session_seconds`, `remaining_ms`, `narration_chars[]`; v2: `protocol: 2`, `slide_count`, `idle_close_seconds` (30); `language?` | after preparation, or first message after accept for the original language |
 | `proxy.connected` | `message` | the Azure socket is up |
 | `demo.speaking` | `slide`, `chars`, `remaining`, `remaining_ms`, `request_id?` | acknowledges an accepted `demo.speak` |
 | `demo.notice` | `code` (`rate_limited`, `speak_limit`, `empty_slide`), `message`, `slide?`, `request_id?` | |
@@ -184,8 +244,8 @@ dropped silently. A frame is at most 32 KiB.
 | Quota store unavailable or contended | after accept() → 4503 | fail closed |
 | Narrations per session `DEMO_MAX_SPEAKS` | message filter | 2 × slides, max 40 |
 | `demo.speak` rate limit | message filter | ≥ 1 s apart |
-| Narration length | server truncation | 2,000 chars |
-| Session config 100 % server-side | `build_demo_session_config` | deck language, registry default avatar (or `?avatar=` restricted to the public avatar catalog), allowlisted voice, fixed "read verbatim" instructions, `turn_detection: none`, no input audio, `max_response_output_tokens: 4096` |
+| Narration length | legacy source narration truncation; new translations validated before playback | 2,000 chars |
+| Session config 100 % server-side | `build_demo_session_config` | allowlisted presentation language (deck language when omitted), registry default avatar (or `?avatar=` restricted to the public avatar catalog), allowlisted voice, fixed "read verbatim" instructions, `turn_detection: none`, no input audio, `max_response_output_tokens: 4096` |
 | Strict client→server allowlist | `DemoMessageFilter` | SDP offer, `demo.speak`, `demo.finish` (v2), `demo.activity` (v2, no reply, never forwarded), `response.cancel`, plus `qa.begin` (after_slide) / `qa.audio` / `qa.commit` / `qa.cancel` / `qa.resume` and the typed `qa.ask_text` (v2), handled by the backend (never forwarded) |
 | Demo Q&A (`DEMO_QA_ENABLED`) | `QaSession` + `DemoQuota` | off; 2 questions/session, 15 s of audio (500 characters when typed), 40/day global, 6/day per IP, ≥ 30 s of session left |
 | Azure socket torn down when either side leaves | `handle_demo_proxy` | — |
@@ -407,3 +467,30 @@ demo** while the demo is off or today's allowance is spent).
 
 To stop everything immediately: `azd env set PUBLIC_DEMO_ENABLED false` and
 re-provision (or edit the Container App environment variable in the portal).
+
+## Production acceptance checks
+
+Use existing published live-demo decks, with authentication and all quotas left
+enabled. Tests consume real session/translation budgets and can populate the
+narration cache. Keep credentials and captured evidence outside Git.
+
+| Flow | Required observation |
+|---|---|
+| Public desktop and touch phone | Start, speech, long captions and Q&A do not move Stop out of reach. Compare its position before/after speech; account for page scrolling separately. |
+| Manual slide navigation | The selected slide remains selected, old audible playback stops, and only the new slide is narrated. Rapid clicks must not revive old captions or advance from a stale completion. |
+| English, French, Spanish and Arabic | The selected locale reaches the session and its voice; translated narration, captions and Q&A use it while slide images stay unchanged. Stop remains usable during preparation. |
+| Signed-in presenter | A language change while presenting reconnects and resumes the selected slide; a change while paused retains pause. Notes follow both slide and language. |
+| Arabic captions, notes and Q&A | Inspect rendered right-edge alignment as well as `dir="auto"` and computed direction. An inherited `text-align: left` can defeat RTL alignment despite a correct direction attribute. |
+| Playlist settings | Check language preparation without starting playback. Start and deck-step navigation auto-connect the avatar and write progress; leave these actions out of a settings-only check. |
+| After each run | Stop/disconnect, confirm the session closes, and re-check revision health and runtime logs. Media flow proves playback, not human pronunciation quality. |
+
+The 2026-11-01 deployment was exercised with public French and Spanish desktop
+sessions, an Arabic Pixel 7 session, and signed-in English-to-French switching,
+Arabic narration/notes/Q&A and playlist language preparation. Stop moved **0 px
+when speech started**; observed manual-slide audio interruption was under
+**0.7 seconds**. These are observed run results, not a latency guarantee.
+
+One separate cosmetic limitation remains: the existing `PageHeader` switches
+eyebrow typography above 30 characters. Selecting French can grow that header
+by about 2.5 px; this is a one-time language-selection layout change, not movement
+caused by speaking.

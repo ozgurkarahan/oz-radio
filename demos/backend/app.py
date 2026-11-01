@@ -65,6 +65,10 @@ from services import demo_protocol as dp
 from services import perf_hints
 from services.pptx_parser import parse_pptx, PresentationData
 from services.translation import get_openai_client, translate_text, detect_language
+from services.presenter_narration import (
+    PRESENTER_LANGUAGES, SUPPORTED_LANGUAGES as PRESENTATION_LANGUAGES, PreparationError,
+    prepare_demo_session, prepare_narration, narration_text, translate_narration_texts,
+)
 from services.avatar import submit_batch_synthesis, get_batch_synthesis_status
 from services.voice_proxy import demo_narration_chars, handle_demo_proxy, handle_voice_proxy
 from services.voice_questions import ADMIN_MAX_QUESTIONS, MAX_AUDIO_SECONDS, QaOptions
@@ -736,6 +740,8 @@ async def translate_notes(presentation_id: str, req: TranslateNotesRequest):
     require_id(presentation_id, UUID_RE, "Presentation")
 
     target_lang = req.target_language
+    if target_lang not in PRESENTATION_LANGUAGES:
+        raise HTTPException(status_code=422, detail="Unsupported presentation language")
 
     # Load slides from Cosmos or in-memory
     cosmos_doc = None
@@ -751,7 +757,7 @@ async def translate_notes(presentation_id: str, req: TranslateNotesRequest):
         slides_data = cosmos_doc.get("slides", [])
     else:
         slides_data = [
-            {"index": s.index, "notes": s.notes, "translated_notes": {}}
+            {"index": s.index, "notes": s.notes, "body": s.body, "title": s.title, "translated_notes": {}}
             for s in p.slides
         ]
         # Try to build cosmos_doc from in-memory so translations can be persisted
@@ -761,69 +767,44 @@ async def translate_notes(presentation_id: str, req: TranslateNotesRequest):
                 "filename": p.filename,
                 "slide_count": p.slide_count,
                 "pptx_url": p.pptx_url,
+                "language": getattr(p, "language", None) or "en-US",
                 "notes_count": sum(1 for s in p.slides if s.notes),
                 "slides": slides_data,
             }
-            store.save_presentation(cosmos_doc)
+            if not store.save_presentation(cosmos_doc):
+                raise HTTPException(status_code=503, detail="Could not save the presentation for translation")
 
-    # Separate cached vs. needs-translation
-    to_translate = []
-    result_map: dict[int, str] = {}
+    if cosmos_doc and store and store.cosmos_available:
+        try:
+            texts, cached = await prepare_narration(cosmos_doc, target_lang, config, store)
+        except PreparationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return TranslateNotesResponse(
+            presentation_id=presentation_id, target_language=target_lang,
+            translated_slides=[TranslatedSlide(index=int(idx), translated_notes=text) for idx, text in texts.items()],
+            cached=cached,
+        )
 
-    for sd in slides_data:
-        notes = sd.get("notes", "")
-        if not notes.strip():
-            continue
-        cached = sd.get("translated_notes", {}).get(target_lang)
-        if cached:
-            result_map[sd["index"]] = cached
-        else:
-            to_translate.append(sd)
-
-    all_cached = len(to_translate) == 0
-
-    # Translate missing notes concurrently
-    if to_translate:
-        openai_client = get_openai_client(config)
-        loop = asyncio.get_event_loop()
-
-        async def _translate_one(slide_doc: dict) -> tuple[int, str]:
-            translated = await loop.run_in_executor(
-                None,
-                translate_text,
-                openai_client,
-                slide_doc["notes"],
-                target_lang,
-                config.openai_chat_deployment,
-            )
-            return slide_doc["index"], translated
-
-        results = await asyncio.gather(*[_translate_one(sd) for sd in to_translate])
-        new_translations = dict(results)
-        result_map.update(new_translations)
-
-        # Persist new translations in Cosmos DB
-        if cosmos_doc and store and store.cosmos_available:
-            for slide_doc in cosmos_doc["slides"]:
-                idx = slide_doc["index"]
-                if idx in new_translations:
-                    if "translated_notes" not in slide_doc:
-                        slide_doc["translated_notes"] = {}
-                    slide_doc["translated_notes"][target_lang] = new_translations[idx]
-            store.save_presentation(cosmos_doc)
-            logger.info(
-                "Cached %d translated notes (%s) for %s",
-                len(new_translations), target_lang, presentation_id,
-            )
+    # Local development without Cosmos still uses the same bounded translator.
+    try:
+        result_map = await translate_narration_texts(
+            {str(sd["index"]): narration_text(sd, demo=False) for sd in slides_data},
+            target_lang, config,
+        )
+    except PreparationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Translating local presentation %s failed", presentation_id)
+        raise HTTPException(status_code=502, detail="Translation failed. Please try again.") from None
 
     return TranslateNotesResponse(
         presentation_id=presentation_id,
         target_language=target_lang,
         translated_slides=[
-            TranslatedSlide(index=idx, translated_notes=text)
+            TranslatedSlide(index=int(idx), translated_notes=text)
             for idx, text in sorted(result_map.items())
         ],
-        cached=all_cached,
+        cached=False,
     )
 
 
@@ -1050,6 +1031,7 @@ async def demo_config():
     out: dict = {
         "enabled": enabled,
         "session_seconds": effective_demo_session_seconds(),
+        "languages": list(PRESENTER_LANGUAGES),
         "qa": {
             "enabled": enabled and demo_qa_enabled(),
             "max_questions": demo_qa_max_questions(),
@@ -1117,6 +1099,13 @@ async def demo_voice_websocket(ws: WebSocket):
     if not config:
         await ws.close(code=1011, reason="Service not configured")
         return
+    source_language = deck.get("language") if isinstance(deck.get("language"), str) else "en-US"
+    language = ws.query_params.get("language") or source_language or "en-US"
+    if language not in PRESENTATION_LANGUAGES:
+        await ws.accept()
+        await ws.send_json({"type": "error", "error": {"code": "narration_preparation", "message": "This presentation language is not supported."}})
+        await ws.close(code=1011, reason="Unsupported presentation language")
+        return
     if not DEMO_SESSIONS.try_acquire():
         await ws.accept()
         await ws.close(code=1013, reason="The demo avatar is busy, try again in a minute")
@@ -1142,7 +1131,6 @@ async def demo_voice_websocket(ws: WebSocket):
             return
 
         slides = [s for s in (deck.get("slides") or []) if isinstance(s, dict)]
-        language = deck.get("language") if isinstance(deck.get("language"), str) else "en-US"
         avatar_q = ws.query_params.get("avatar")
         session_cap = effective_demo_session_seconds()
         await ws.accept()
@@ -1166,14 +1154,24 @@ async def demo_voice_websocket(ws: WebSocket):
             language=language or "en-US",
         )
         try:
+            if language != (source_language or "en-US"):
+                await ws.send_json({"type": dp.MSG_PREPARING, "language": language, "remaining_ms": session_cap * 1000})
+                prepared = await prepare_demo_session(ws, deck, language, config, store, deadline)
+                if prepared is None:
+                    return
+                current_deck = await asyncio.to_thread(_live_demo_deck, deck_id)
+                if not current_deck:
+                    raise PreparationError("This deck is no longer available for the live demo.")
+                slides = prepared
             narration_chars = demo_narration_chars(slides)
             await ws.send_json({"type": dp.MSG_STARTED, "session_seconds": session_cap,
-                                "remaining_ms": session_cap * 1000,
+                                "remaining_ms": max(0, round((deadline - time.monotonic()) * 1000)),
+                                **({"language": language} if ws.query_params.get("language") else {}),
                                 "narration_chars": narration_chars,
                                 "protocol": dp.PROTOCOL_VERSION,
                                 "slide_count": len(narration_chars),
                                 "idle_close_seconds": dp.IDLE_CLOSE_SECONDS})
-            async with asyncio.timeout(session_cap):
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
                 close = await handle_demo_proxy(
                     ws,
                     config,
@@ -1192,6 +1190,9 @@ async def demo_voice_websocket(ws: WebSocket):
                     await ws.close(code=close[0], reason=close[1])
             except Exception:
                 pass
+        except PreparationError as exc:
+            await ws.send_json({"type": "error", "error": {"code": "narration_preparation", "message": str(exc)}})
+            await ws.close(code=1011, reason="Narration preparation failed")
         except TimeoutError:
             logger.info("Demo voice session reached the time cap")
             try:
@@ -1275,6 +1276,7 @@ class AgentChatRequest(BaseModel):
     messages: list[AgentChatMessage] = Field(..., max_length=100)
     presentation_id: Optional[str] = Field(None, max_length=64)
     slide_index: Optional[int] = Field(None, ge=0, le=10000)
+    language: str = Field("en-US", max_length=16)
 
 
 def sanitize_chat_history(messages: list[AgentChatMessage]) -> list[dict]:
@@ -1455,11 +1457,14 @@ async def agent_chat(req: AgentChatRequest):
     """
     if not config:
         raise HTTPException(status_code=503, detail="Service not configured")
+    if req.language not in PRESENTATION_LANGUAGES:
+        raise HTTPException(status_code=422, detail="Unsupported presentation language")
 
     openai_client = get_openai_client(config)
 
     # Build message list for the LLM
-    messages: list[dict] = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
+    from services.translation import LANGUAGE_NAMES
+    messages: list[dict] = [{"role": "system", "content": AGENT_SYSTEM_PROMPT + f"\nAnswer in {LANGUAGE_NAMES[req.language]}."}]
 
     # Inject slide context if available
     if req.presentation_id and req.presentation_id in presentations:
@@ -1810,6 +1815,7 @@ async def _boot_payload() -> dict:
         "demo": {
             "enabled": enabled,
             "session_seconds": effective_demo_session_seconds(),
+            "languages": list(PRESENTER_LANGUAGES),
             "qa": {"enabled": enabled and demo_qa_enabled(), "max_questions": demo_qa_max_questions()},
             "remaining_today": None,
         },

@@ -1,11 +1,43 @@
 /* AvatarPanel — the "Now presenting" rail: live stage, host identity, controls. */
 .avatar-rail {
-  container: avatar-panel / inline-size;
+  container: none;
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
   min-width: 0;
-  text-align: left;
+  text-align: start;
+}
+
+.avatar-dock__actions {
+  flex: 0 0 auto;
+  min-height: 44px;
+  background: var(--c-canvas);
+}
+
+.avatar-dock__content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.avatar-dock__actions .avatar-rail__start {
+  min-height: 44px;
+}
+
+@media (min-width: 961px) {
+  .avatar-rail--portrait .avatar-rail__stage {
+    width: min(100%, clamp(144px, 26dvh, 460px));
+  }
+  .avatar-dock {
+    position: sticky;
+    top: var(--sp-3);
+  }
+  .avatar-dock__content {
+    max-height: 35vh;
+  }
 }
 
 .avatar-rail__head {
@@ -137,6 +169,12 @@
 .avatar-rail__controls > .btn {
   max-width: 100%;
   min-width: 0;
+  white-space: normal;
+}
+
+.avatar-rail__controls > .avatar-session-stop {
+  flex: 1 1 100%;
+  min-height: 44px;
 }
 
 /* Keep controls aligned with the capped portrait stage when the rail is wide (stacked layout). */
@@ -149,18 +187,6 @@
 
 .avatar-rail__start {
   flex: 1 1 auto;
-}
-
-/* Very narrow rails: let long labels wrap instead of overflowing. */
-@container avatar-panel (max-width: 260px) {
-  .avatar-rail__controls > .btn {
-    flex: 1 1 100%;
-    padding-block: 6px;
-    border-radius: var(--r-lg);
-    white-space: normal;
-    line-height: 1.2;
-    text-align: center;
-  }
 }
 
 .avatar-rail__note {
@@ -347,8 +373,8 @@
   flex-direction: column;
   justify-content: flex-end;
   box-sizing: border-box;
-  min-height: calc(2 * 1.45em + 2 * var(--caption-pad) + 2 * var(--bw));
-  max-height: calc(5 * 1.45em + 2 * var(--caption-pad) + 2 * var(--bw));
+  height: calc(3 * 1.45em + 2 * var(--caption-pad) + 2 * var(--bw));
+  min-height: calc(3 * 1.45em + 2 * var(--caption-pad) + 2 * var(--bw));
   margin: 0;
   padding: var(--caption-pad) var(--sp-3);
   border: var(--bw) solid transparent;
@@ -461,6 +487,16 @@
 }
 
 @media (max-width: 960px) {
+  .page.presenter,
+  .page.live-page,
+  .page.live-page.live--teams {
+    padding-bottom: calc(var(--sp-8) + var(--demo-dock-h, 0px));
+  }
+
+  html:root[data-demo-dock] {
+    scroll-padding-bottom: calc(var(--demo-dock-h, 0px) + var(--mini-player-h, 0px) + env(safe-area-inset-bottom, 0px));
+  }
+
   /* Phones: the avatar tile is smaller so the slide, the tile and the dock fit one screen. */
   .avatar-rail--demo.avatar-rail--portrait .avatar-rail__stage {
     max-width: 240px;
@@ -483,7 +519,7 @@
    * Thumb zone: Start (then Stop), the captions and the questions live in a bar fixed to the bottom of the screen, so
    * they are reachable without scrolling while the slide above stays readable. presenter.css keeps the page clear of it.
    */
-  .avatar-rail--demo .avatar-dock {
+  .avatar-rail .avatar-dock {
     position: fixed;
     right: 0;
     bottom: 0;
@@ -491,7 +527,7 @@
     z-index: 40;
     gap: var(--sp-1);
     max-height: min(45vh, 24rem);
-    overflow-y: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
     padding:
       var(--sp-2)
@@ -500,6 +536,18 @@
       max(var(--gutter), env(safe-area-inset-left, 0px));
     background: var(--c-canvas);
     border-top: var(--bw) solid var(--c-line);
+  }
+
+  .avatar-dock__actions {
+    order: 1;
+  }
+
+  .avatar-dock__actions .avatar-session-stop {
+    order: 1;
+  }
+
+  .avatar-dock__content {
+    flex: 1 1 auto;
   }
 
   /* A long answer scrolls inside its own box and gives way before the controls do: they stay on screen. */
@@ -522,7 +570,7 @@
   }
 
   /* The fixed mini-player (only while an episode is playing) sits at the very bottom: the dock rides on top of it. */
-  :root[data-mini-player] .avatar-rail--demo .avatar-dock {
+  :root[data-mini-player] .avatar-rail .avatar-dock {
     bottom: calc(var(--mini-player-h, 0px) + env(safe-area-inset-bottom, 0px));
     padding-bottom: var(--sp-2);
   }

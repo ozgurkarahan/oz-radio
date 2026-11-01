@@ -196,7 +196,7 @@ test.describe('Raise hand — public demo', () => {
     // One Start tap presented the first slide by itself: visitors have no "Present all" / "Present this slide".
     await expect(page.getByRole('button', { name: /^Present/ })).toHaveCount(0);
     await expect.poll(() => voice.items.length).toBe(1);
-    expect(voice.ofType('demo.speak')).toEqual([{ type: 'demo.speak', slide: 0 }]);
+    expect(voice.ofType('demo.speak')).toEqual([{ type: 'demo.speak', slide: 0, request_id: expect.any(String) }]);
     await avatar.startTurn(page, voice.items[0]);
     await expect(page.getByTestId('ask-now')).toHaveCount(0);
     await page.getByTestId('raise-hand').click();
@@ -357,11 +357,13 @@ test.describe('Raise hand — playlist deck switch', () => {
       await expect.poll(() => voice.ofType('context.switch').length).toBe(1);
       expect(voice.ofType('response.cancel').length).toBeGreaterThanOrEqual(1);
       expect(voice.ofType('output_audio_buffer.clear')).toHaveLength(1);
-      // Still loud: the new deck does not start for a while (bounded at 3 s).
+      // Still loud: do not overlap the new deck with the residual audio.
       await page.waitForTimeout(1500);
       expect(voice.ofType('response.create')).toHaveLength(1);
+      clearInterval(keepLoud);
+      await page.evaluate(() => (window as any).__ozRadioTest.audioLevel(-90));
       await expect.poll(() => voice.ofType('response.create').length, { timeout: 5000 }).toBe(2);
-      // The new turn began during residual audio: not "heard" from the old tail.
+      // Silence from the previous turn is not speech from the new turn.
       const snap = await page.evaluate(() => (window as any).__ozRadioTest.playback());
       expect(snap).toMatchObject({ kind: 'slide', heard: false });
     } finally {

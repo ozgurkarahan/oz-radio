@@ -707,8 +707,8 @@ export async function mockApi(page: Page, role: Role, opts: MockApiOptions = {})
     if (translateMatch && m === 'POST') {
       if (!admin) return json({ detail: 'Sign-in required' }, 401);
       const lang = JSON.parse(req.postData() || '{}').target_language as string;
-      return json({ deck_id: translateMatch[1], target_language: lang, cached: false,
-        translated_notes: Object.fromEntries([0, 1, 2].map((i) => [String(i), `Notes ${lang} ${i + 1}`])) });
+      return json({ deck_id: translateMatch[1], target_language: lang, cached: lang === 'fr-FR',
+        translated_notes: Object.fromEntries([0, 1, 2].map((i) => [String(i), lang === 'fr-FR' ? FR_NOTES[i] : `Notes ${lang} ${i + 1}`])) });
     }
     if (p === '/api/search' && m === 'POST') {
       return json({ results: [{ deck_id: 'deck-plain', deck_title: 'ai-ethics', slide_index: 1, slide_title: 'Bias', snippet: 'Bias and fairness', score: 0.9 }] });
@@ -864,12 +864,12 @@ export async function mockVoice(page: Page, opts: VoiceMockOptions = {}): Promis
     mock.send = send;
     mock.close = (code, reason) => { void ws.close({ code, reason }); };
     let remaining = opts.remainingQuestions ?? 2;
-    const speakTurn = (chars: number) => {
+    const speakTurn = (chars: number, requestId?: string) => {
       n += 1;
       const rid = `resp_${n}`;
       const iid = `item_${n}`;
       mock.items.push(iid);
-      send({ type: 'response.created', response: { id: rid } });
+      send({ type: 'response.created', response: { id: rid, ...(requestId ? { metadata: { narration_request_id: requestId } } : {}) } });
       send({ type: 'response.output_item.added', response_id: rid, item: { id: iid, role: 'assistant' } });
       if (opts.wordTimestamps) {
         send({ type: 'response.audio_timestamp.delta', response_id: rid, item_id: iid, audio_offset_ms: 0, audio_duration_ms: Math.max(300, chars * 20), text: 'w', timestamp_type: 'word' });
@@ -894,11 +894,11 @@ export async function mockVoice(page: Page, opts: VoiceMockOptions = {}): Promis
           send({ type: 'session.updated', session: { id: 'sess_1' } });
           break;
         case 'response.create':
-          speakTurn(40);
+          speakTurn(40, msg.response?.metadata?.narration_request_id);
           break;
         case 'demo.speak':
-          send({ type: 'demo.speaking', slide: msg.slide, chars: 130, remaining: 9, remaining_ms: opts.demoRemainingMs ?? 290000 });
-          speakTurn(130);
+          send({ type: 'demo.speaking', slide: msg.slide, request_id: rid, chars: 130, remaining: 9, remaining_ms: opts.demoRemainingMs ?? 290000 });
+          speakTurn(130, rid);
           break;
         case 'context.switch':
           send({ type: 'context.switched', deck_id: msg.deck_id, slide_count: 3 });

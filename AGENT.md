@@ -20,7 +20,12 @@ The repo covers complementary avatar features in a single app:
 1. **Async mode**: Upload a PPT in advance, select target language and avatar, system generates a video of the avatar presenting each slide using speaker notes (translated to target language)
 2. **Real-time mode**: Upload PPT on the fly, configure language, avatar begins speaking immediately as user navigates slides
 3. **Slide Q&A**: While viewing a slide, user can ask questions about the content being shown — AI answers based on slide content and speaker notes
-4. **Multilingual**: Avatar speaks in a chosen language regardless of the source language of the speaker notes (translation + TTS)
+4. **Multilingual**: Avatar speaks in a chosen language regardless of the source language of the speaker notes (translation + TTS); preparation must finish before narration, with explicit retry on failure. Public demos offer English, French, Spanish and Arabic; Kurmanji is visibly unavailable pending verified speech support.
+
+**Presenter controls:** Stop stays outside scrolling captions/Q&A and fixed on
+phones. Manual slide changes cancel old narration and clear buffered audio; rapid
+navigation presents only the latest selection. Paused or disconnected browsing
+stays silent.
 
 ### Teams
 5. **Teams embedding**: Embed Oz Radio in Microsoft Teams as a static tab
@@ -41,6 +46,25 @@ Hybrid exposure: anonymous visitors may load the SPA and view **published** vide
 ## Deployment
 
 To provision or deploy to Azure, follow [`BOOTSTRAP.md`](BOOTSTRAP.md). It gives ordered gates and the points where you must stop and ask the human. The human runbook is [`docs/provisioning.md`](docs/provisioning.md). VS Code prompt: `.github/prompts/deploy.prompt.md`.
+
+## How to verify
+
+Run from the repository root with the backend's Python dependencies installed.
+
+| Check | Command or procedure |
+|---|---|
+| Frontend types and production build | `npm --prefix demos\frontend run build` |
+| Offline backend tests | `python -m pytest demos\backend\tests -q` |
+| Presenter browser regressions | Start Vite with `npm --prefix demos\frontend run dev -- --host 127.0.0.1 --port 5173 --strictPort`. In another shell, set `$env:AI_PRESENTER_BASE_URL = "http://127.0.0.1:5173"` and run `npx playwright test presenter-controls-languages.spec.ts presenter-playback.spec.ts raise-hand.spec.ts --project=chromium --reporter=line`. These suites mock the API and avatar. |
+| Real speech/avatar E2E | Follow [Live browser E2E](README.md#live-browser-e2e-real-azure-real-avatar); it is opt-in and consumes Azure services. |
+| Deployed presenter | Follow the [production acceptance checks](docs/live-demo.md#production-acceptance-checks), then inspect revision health and runtime logs. A successful deployment command alone is not verification. |
+
+For presenter changes, verify Stop geometry, selected-slide narration, cancellation
+of stale turns, language readiness, and actual RTL alignment of captions, notes
+and Q&A. Preserve pause, one-slide and all-slides behavior. Keep Azure auth and
+quotas enabled; never point reset/upload/render test runners at production.
+Report pre-existing failures separately rather than treating them as passing.
+
 ## Key Technologies
 
 | Service | Purpose |
@@ -80,6 +104,7 @@ To provision or deploy to Azure, follow [`BOOTSTRAP.md`](BOOTSTRAP.md). It gives
 | `demos/backend/services/pptx_parser.py` | PPT parsing + LibreOffice → PDF → PNG image rendering |
 | `demos/backend/services/voice_proxy.py` | WebSocket proxy for VoiceLive avatar API (admin `/ws/voice` + the public live demo, protocol v2); the shared demo constants (message types, close codes, timings, boot block) are in `services/demo_protocol.py`, the twin of `demoProtocol.ts` / `boot.ts` on the frontend |
 | `demos/backend/services/voice_questions.py` | Raise-hand voice Q&A over both voice WebSockets (`qa.*` protocol, audio validation, Speech STT, admin/demo limits) |
+| `demos/backend/services/presenter_narration.py` | Shared bounded narration translation, source-versioned caches and cancellation for public demos, signed-in decks and Live uploads |
 | `demos/backend/services/deck_qa.py` | Deck-grounded answer to an audience question (GPT-4.1 JSON mode, no tools/history) |
 | `demos/backend/services/avatar_registry.py` | Avatar catalog: stock avatars, `CUSTOM_AVATARS_JSON`, `HIDE_STOCK_AVATARS`, podcast crops |
 | `demos/backend/security.py` | Quotas and guardrails (`DAILY_GENERATION_QUOTA`, `MAX_PENDING_RENDERS`, the podcast compose slot `MAX_CONCURRENT_COMPOSES`, `DEMO_*`, `DEMO_QA_*`; durable demo quota in Cosmos) |
@@ -93,6 +118,7 @@ To provision or deploy to Azure, follow [`BOOTSTRAP.md`](BOOTSTRAP.md). It gives
 | `demos/frontend/src/components/RaiseHandPanel.tsx` | Raise-hand Q&A controls (rendered in `AvatarPanel`); mic capture in `src/services/voiceCapture.ts` |
 | `demos/frontend/src/components/LanguageSelector.tsx` | Language picker with `variant: 'dark' \| 'light'` (dark = gradient banners, light = white cards) |
 | `demos/frontend/src/services/decksApi.ts` | Decks API client (decks, search, playlists, recommend) |
+| `demos/frontend/src/services/useDeckNarration.ts` | Signed-in deck/playlist translation readiness, retry and stale-result rejection |
 | `demos/frontend/src/services/demo.ts` | Public live demo config (boot block, else `/api/demo/config`) and same-deck recording lookup; the protocol types and the close-code → outcome mapping are in `demoProtocol.ts`, the first-paint boot block in `boot.ts` |
 | `demos/frontend/src/services/teams.ts` | Microsoft Teams SDK integration helpers |
 | `demos/backend/auth.py` | Hybrid exposure model — Easy Auth principal parsing, `AUTH_MODE`, object-ID allowlist, `GET /api/me` |

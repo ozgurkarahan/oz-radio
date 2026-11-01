@@ -49,6 +49,27 @@ Owner tools sit together in one menu (*Owner tools* for visitors, *Create* for t
 - **📎 Teams Integration** — Embed as a Microsoft Teams Static Tab with theme support (dark/light/contrast)
 - **🔒 Hybrid exposure** — anonymous visitors browse the *published* library; everything else requires a Microsoft Entra ID sign-in on an allowlist
 
+### Live presentation controls and languages
+
+Stop stays separate from captions and questions, including in the fixed phone
+controls. Selecting a different slide during narration interrupts the previous
+audio and narrates the selected slide; rapid clicks settle on the last selection.
+Disconnected browsing stays silent, and signed-in Pause / Speak slide / Present
+all retain their distinct behavior.
+
+Public live demos offer **English, French, Spanish and Arabic** before Start.
+First use prepares and caches translated narration with a waiting state; Stop
+remains available during preparation. Stop before changing language. Narration,
+live captions and Q&A follow the selected language; the original slide images
+and content do not change. Signed-in decks, Live uploads and playlists use the
+same readiness checks, with a retry action when translation fails.
+
+**Kurdish (Kurmanji, Latin script) is shown as unavailable**, not silently read
+with an English voice. Its speech-provider feasibility is tracked separately
+from the four supported release languages. See [language preparation and
+limits](docs/live-demo.md#presentation-language-preparation) for compatibility,
+quotas and provider references.
+
 ---
 
 ## 📸 Screenshots
@@ -564,6 +585,7 @@ The first-visit experience (front door, Home and navigation, the live demo, List
 | `tests/ux-front-door.spec.ts` | The branded static shell while the bundle loads, the failed-bundle message, route crashes and the 404 page, document titles and focus after navigation, layout stability on a Pixel 7 |
 | `tests/ux-home-nav.spec.ts` | Home with the boot block and without it, failed versus empty lists, the gate pages, the owner menu and the live-demo / recording call to action |
 | `tests/ux-demo.spec.ts` | The live demo on the deck page: one tap to presenting, the outcome cards and their recordings, captions, countdown warnings, the phone control bar, typed and voice questions. The WebRTC media is simulated |
+| `tests/presenter-controls-languages.spec.ts` | Fixed desktop/phone controls; manual slide and embedded-video changes; stale-response rejection; pause/reconnect/Stop; public language admission; Arabic RTL captions, notes and Q&A; Live-upload translation |
 | `tests/ux-listen-watch.spec.ts` | Listen and Watch: language and level before play, the captions track, the `?video=` deep link, expired links, offline and failure states |
 | `tests/mobile-ux-listen-watch.spec.ts` | The phone half of Listen and Watch: the transcript clears the bottom dock, and language, level and durations are readable on a phone. It matches the `mobile-*` projects, so `npm run test:mobile` runs it; on desktop Chromium it emulates a 412 × 839 touch phone |
 | `tests/ux-fixtures.spec.ts` | The shared fixtures and the contract smoke test: the TypeScript and Python live-demo constants must agree |
@@ -572,14 +594,15 @@ The first-visit experience (front door, Home and navigation, the live demo, List
 ```powershell
 npm run test:ux                                                       # ux-front-door, ux-home-nav, ux-demo, ux-listen-watch and ux-fixtures, on chromium
 npx playwright test tests/mobile-ux-listen-watch.spec.ts --project=chromium
+npx playwright test presenter-controls-languages.spec.ts presenter-playback.spec.ts raise-hand.spec.ts --project=chromium
 $env:OZ_RADIO_COLD_PATH = "1"; npx playwright test tests/cold-path.spec.ts --project=chromium --retries=0
 ```
 
-A test that proves a failure state starts its title with that state's ID in brackets (for example `[T3-02]`), so every failure can be traced to its test. Backend tests run without Azure: `cd demos/backend && pytest tests`, and the live-demo protocol is covered by `test_live_demo.py`, `test_demo_qa_ws.py`, `test_voice_questions.py` and `test_boot_block.py`.
+A test that proves a failure state starts its title with that state's ID in brackets (for example `[T3-02]`), so every failure can be traced to its test. Backend tests run without Azure: `cd demos/backend && pytest tests`, and the live-demo protocol is covered by `test_live_demo.py`, `test_demo_qa_ws.py`, `test_voice_questions.py` and `test_boot_block.py`. `test_presenter_narration.py` covers translation bounds, source-versioned caches, conditional writes, concurrent callers and cancellation.
 
 ### Live browser E2E (real Azure, real avatar)
 
-`tests/e2e-live.spec.ts` drives real Chromium against a local backend wired to real Speech / Voice Live / OpenAI: deck upload → avatar (WebRTC video + audio) → "Present all" with playback-driven advance, raise hand (fake-mic voice question, Ask now, typed), French narration, the anonymous public demo (countdown, 2-question cap) and a short podcast render + frame checks. It is **skipped unless `OZ_RADIO_LIVE_E2E=1`**, so CI and the mocked suites never touch Azure. Needs `az login` with data-plane access to the Speech/AI Services and OpenAI resources in `demos/backend/.env`, LibreOffice, and ffmpeg/ffprobe (`OZ_RADIO_E2E_TOOL_DIRS` when not on `PATH`).
+`tests/e2e-live.spec.ts` drives real Chromium against a local backend wired to real Speech / Voice Live / OpenAI: deck upload → avatar (WebRTC video + audio) → "Present all" with playback-driven advance, raise hand (fake-mic voice question, Ask now, typed), French narration, public Arabic preparation and manual slide interruption, the anonymous public demo (countdown, 2-question cap) and a short podcast render + frame checks. It is **skipped unless `OZ_RADIO_LIVE_E2E=1`**, so CI and the mocked suites never touch Azure. Needs `az login` with data-plane access to the Speech/AI Services and OpenAI resources in `demos/backend/.env`, LibreOffice, and ffmpeg/ffprobe (`OZ_RADIO_E2E_TOOL_DIRS` when not on `PATH`).
 
 - `tests/e2e_live_server.py` runs the real app with an in-memory Cosmos stand-in (no Cosmos/Blob locally) and `AUTH_MODE=easyauth`.
 - `demos/frontend/vite.e2e-live.config.ts` plays the Container Apps Easy Auth front door: the admin instance injects the signed-in principal headers on `/api` and `/ws`, the anonymous instance injects none.
@@ -599,6 +622,11 @@ npx playwright test tests/e2e-live.spec.ts --project=chromium --workers=1    # -
 ```
 
 Evidence (screenshots, WebSocket / data-channel / analyser timelines as JSON, podcast frames) is written to `OZ_RADIO_E2E_EVIDENCE`.
+
+For checks against the deployed app rather than the local E2E backend, follow
+the [production presenter acceptance checks](docs/live-demo.md#production-acceptance-checks).
+Those checks use existing published decks and consume real session/translation
+quotas; do not run the reset/upload/render fixture suites against production.
 
 ---
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { Eye, Mic, Presentation as PresentationIcon } from 'lucide-react';
 import SlideViewer from '../components/SlideViewer';
@@ -8,11 +8,12 @@ import LanguageSelector from '../components/LanguageSelector';
 import { type Presentation } from '../services/api';
 import {
   DeckDetail, getDeck,
-  DECK_VOICES,
+  PRESENTER_VOICES as DECK_VOICES,
   avatarForVoice,
   voiceForLanguage,
-  deckNeedsNotesTranslation, mergeDeckTranslations, presenterSlides, translateDeckNotes,
+  presenterSlides,
 } from '../services/decksApi';
+import { useDeckNarration } from '../services/useDeckNarration';
 import { isPhotoAvatar, pickAvatarForGender, pickDefaultAvatar, useAvatars } from '../services/avatars';
 import { useAuth } from '../services/auth';
 import { fetchBootFallback, pickDemoDeck, readBoot } from '../services/boot';
@@ -92,6 +93,7 @@ export default function DeckPresentPage() {
   const [language, setLanguage] = useState('en-US');
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [autoPlayVideo, setAutoPlayVideo] = useState(autoplay);
+  const [sessionActive, setSessionActive] = useState(false);
 
   const [selectedVoice, setSelectedVoice] = useState<string>(DECK_VOICES[1].id); // Ava
   const [selectedAvatar, setSelectedAvatar] = useState<string>('');
@@ -114,7 +116,13 @@ export default function DeckPresentPage() {
     setDeck(null);
     setError(null);
     getDeck(deckId)
-      .then((d) => { if (!cancelled) { setDeck(d); if (d.language) setLanguage(d.language); } })
+      .then((d) => { if (!cancelled) {
+        setDeck(d);
+        if (d.language) {
+          setLanguage(d.language);
+          setSelectedVoice((voice) => voiceForLanguage(voice, d.language));
+        }
+      } })
       .catch((e) => { if (!cancelled) setError(e ?? new Error('Deck not found')); });
     return () => { cancelled = true; };
   }, [deckId, reloadKey]);
@@ -130,17 +138,7 @@ export default function DeckPresentPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deck]);
 
-  // Admin: fetch (and cache server-side) translated speaker notes for the selected language.
-  const translationRequested = useRef(new Set<string>());
-  useEffect(() => {
-    if (!isAdmin || !deck || !deckNeedsNotesTranslation(deck, language)) return;
-    const key = `${deck.deck_id}|${language}`;
-    if (translationRequested.current.has(key)) return;
-    translationRequested.current.add(key);
-    translateDeckNotes(deck.deck_id, language)
-      .then((r) => setDeck((d) => (d && d.deck_id === r.deck_id ? mergeDeckTranslations(d, r.target_language, r.translated_notes) : d)))
-      .catch((e) => console.warn('Speaker notes translation failed:', e));
-  }, [isAdmin, deck, language]);
+  const narration = useDeckNarration(deck, language, isAdmin, setDeck);
 
   // Auto-pick gender-appropriate avatar when voice changes
   function onVoiceChange(voiceId: string) {
@@ -292,10 +290,18 @@ export default function DeckPresentPage() {
                   </Select>
                 </Field>
 
-                <LanguageSelector value={language} onChange={onLanguageChange} variant="light" />
+                <LanguageSelector presenter value={language} onChange={onLanguageChange} variant="light" />
               </div>
             </section>
           )}
+          {demoMode && demo.languages?.length && (
+            <section className="presenter-settings" aria-label="Presentation language">
+              <LanguageSelector presenter value={language} onChange={onLanguageChange} variant="light"
+                languages={[...new Set([...demo.languages, deck?.language || 'en-US'])]} disabled={sessionActive} />
+              <p className="small muted">Narration, captions and questions use this language; slides stay unchanged. Stop before changing language.</p>
+            </section>
+          )}
+          {narration.error && <Alert tone="error">{narration.error} <Button onClick={narration.retry}>Retry translation</Button></Alert>}
 
           <div className="presenter-grid">
             <div className="presenter-grid__main">
@@ -345,6 +351,10 @@ export default function DeckPresentPage() {
                   deckTitle={deck?.title}
                   deckId={demoMode ? undefined : deck?.deck_id}
                   preStartRecording={demoMode ? deckRecording : null}
+                  narrationReady={narration.ready}
+                  narrationError={narration.error}
+                  onSessionActiveChange={setSessionActive}
+                  demoLanguages={demo.languages}
                 />
               )}
             </aside>

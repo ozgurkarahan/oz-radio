@@ -35,6 +35,7 @@ LANGUAGE_NAMES: dict[str, str] = {
 }
 
 REFUSALS: dict[str, str] = {
+    "ar": "هذا الموضوع غير مغطى في هذا العرض التقديمي.",
     "en": "This isn't covered in this presentation.",
     "fr": "Ce point n'est pas abordé dans cette présentation.",
     "es": "Esto no se trata en esta presentación.",

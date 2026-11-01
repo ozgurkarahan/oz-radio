@@ -63,6 +63,10 @@ interface Props {
   preStartRecording?: Recording | null;
   /** Admin: legacy Live upload bound to the voice session (`session.presentation_id`). */
   presentationId?: string;
+  narrationReady?: boolean;
+  narrationError?: string | null;
+  onSessionActiveChange?: (active: boolean) => void;
+  demoLanguages?: readonly string[];
 }
 
 type ResumeAction = 'next' | 'same' | 'stay';
@@ -116,6 +120,7 @@ export default function AvatarPanel({
   presentation, currentSlide, language, onSlideChange, videoPlaying = false, onRequestVideoAutoPlay,
   selectedAvatar, selectedVoice, autoStart = false, mode = 'wide', access = 'admin', demoSessionSeconds = 180,
   demoQa, deckTitle, deckId, preStartRecording, presentationId,
+  narrationReady = true, narrationError, onSessionActiveChange, demoLanguages,
 }: Props) {
   const [connected, setConnected] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -134,6 +139,17 @@ export default function AvatarPanel({
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReconnectSpeakRef = useRef(false);
+  const reconnectModeRef = useRef({ presenting: false, paused: false, restore: false });
+  const pendingLanguageStartRef = useRef(false);
+  const [languageWaiting, setLanguageWaiting] = useState(false);
+  const narrationReadyRef = useRef(narrationReady);
+  narrationReadyRef.current = narrationReady;
+  const pendingSlideRef = useRef<number | null>(null);
+  const narrationRequestRef = useRef<string | null>(null);
+  const ignoredResponsesRef = useRef(new Set<string>());
+  const automaticSlideRef = useRef<number | null>(null);
+  const navigationGenerationRef = useRef(0);
+  const preparationErrorRef = useRef<string | null>(null);
   const stopSessionRef = useRef<() => void>(() => {});
   // The one <audio> element of the avatar's voice. It lives in the JSX for the whole life of the panel (not created per
   // session) so the Start tap can bank the user activation on it.
@@ -143,6 +159,7 @@ export default function AvatarPanel({
   const handleMessageRef = useRef<(event: MessageEvent) => void>(() => {});
   const handleMediaStateRef = useRef<(state: string) => void>(() => {});
   const prevVideoPlayingRef = useRef(videoPlaying);
+  const videoSlideRef = useRef<{ deck: string; slide: number } | null>(null);
   const auth = useAuth();
   const isDemo = access === 'demo';
   const isDemoRef = useRef(isDemo);
@@ -389,6 +406,7 @@ export default function AvatarPanel({
     if (next < presentationRef.current.slide_count) {
       console.log(`[Advance] Moving to slide ${next + 1}`);
       currentSlideRef.current = next;
+      automaticSlideRef.current = next;
       onSlideChangeRef.current(next);
       scheduleSpeak(next, gapMs);
     } else {
@@ -401,19 +419,26 @@ export default function AvatarPanel({
 
   // When language changes while connected, tear down the session and reconnect with new language
   useEffect(() => {
-    if (language === prevLanguageRef.current) return;
-    prevLanguageRef.current = language;
-    if (!connected) return;
-
-    setStatus(`Switching language to ${language} — reconnecting avatar...`);
-    pendingReconnectSpeakRef.current = true;
-    // Full teardown, then reconnect with new language config
-    stopSessionRef.current();
-    // Small delay to let cleanup finish before reconnecting
-    setTimeout(() => {
+    if (isDemo) return;
+    if (language !== prevLanguageRef.current) {
+      prevLanguageRef.current = language;
+      const waiting = pendingLanguageStartRef.current || reconnectModeRef.current.restore;
+      const wasActive = wsRef.current !== null || waiting;
+      const resumeSpeech = pendingReconnectSpeakRef.current || playback.activeKind === 'slide' || presentingRef.current;
+      const resumeMode = waiting ? { ...reconnectModeRef.current, restore: wasActive }
+        : { presenting: presentingRef.current, paused: pausedRef.current, restore: wasActive };
+      stopSessionRef.current();
+      pendingLanguageStartRef.current = wasActive;
+      setLanguageWaiting(wasActive);
+      pendingReconnectSpeakRef.current = wasActive && resumeSpeech && !resumeMode.paused;
+      reconnectModeRef.current = resumeMode;
+    }
+    if (pendingLanguageStartRef.current && narrationReady) {
+      pendingLanguageStartRef.current = false;
+      setLanguageWaiting(false);
       startSessionRef.current();
-    }, 500);
-  }, [language, connected]);
+    }
+  }, [language, narrationReady, isDemo, playback]);
 
   // The avatar's voice: one persistent <audio> element. `why`: 'start' = inside the Start tap (banks the user activation;
   // the element has no stream yet, so its rejection says nothing), 'track' = the remote audio arrived, 'user' = the visitor
@@ -496,7 +521,9 @@ export default function AvatarPanel({
         const data = m.data;
         if (typeof data === 'string') playback.onDataChannelMessage(data);
         else if (data instanceof ArrayBuffer) playback.onDataChannelMessage(new TextDecoder().decode(data));
-        else if (data instanceof Blob) void data.text().then((t) => playback.onDataChannelMessage(t));
+        else if (data instanceof Blob) void data.text().then((t) => {
+          if (peerConnectionRef.current === pc) playback.onDataChannelMessage(t);
+        });
       };
     };
 
@@ -508,7 +535,7 @@ export default function AvatarPanel({
     let sdpSent = false;
     let offerTimer: ReturnType<typeof setTimeout> | null = null;
     const sendSdpOffer = (reason: string) => {
-      if (sdpSent || !pc.localDescription) return;
+      if (peerConnectionRef.current !== pc || sdpSent || !pc.localDescription || wsRef.current?.readyState !== WebSocket.OPEN) return;
       sdpSent = true;
       trackDemoIce('done');
       if (offerTimer) { clearTimeout(offerTimer); offerTimer = null; }
@@ -517,7 +544,7 @@ export default function AvatarPanel({
       wsRef.current?.send(JSON.stringify({ type: 'session.avatar.connect', client_sdp: sdp }));
     };
     const scheduleOffer = () => {
-      if (sdpSent) return;
+      if (peerConnectionRef.current !== pc || sdpSent) return;
       if (offerTimer) clearTimeout(offerTimer);
       const { at, reason } = planner.due();
       offerTimer = setTimeout(() => { offerTimer = null; sendSdpOffer(reason); }, Math.max(0, at - performance.now()));
@@ -534,6 +561,7 @@ export default function AvatarPanel({
 
     // Receive video/audio tracks from avatar
     pc.ontrack = (e) => {
+      if (peerConnectionRef.current !== pc) return;
       console.log('[WebRTC] Got track:', e.track.kind);
       if (e.track.kind === 'video' && videoRef.current) {
         videoRef.current.srcObject = e.streams[0];
@@ -557,7 +585,7 @@ export default function AvatarPanel({
 
     // Create and set local SDP offer
     pc.createOffer()
-      .then((offer) => pc.setLocalDescription(offer))
+      .then((offer) => { if (peerConnectionRef.current === pc) return pc.setLocalDescription(offer); })
       .then(scheduleOffer)
       .catch((err) => console.warn('[WebRTC] Could not create the offer', err));
   }, [attachAnalyser, playback, playRemoteAudio, clearDemoTimer]);
@@ -917,6 +945,7 @@ export default function AvatarPanel({
 
   // Completion callbacks from the playback controller.
   fns.current.onTurnComplete = (c: Completion) => {
+    if (c.kind === 'slide' && c.meta !== currentSlideRef.current) return;
     console.log(`[Playback] ${c.kind} turn complete (${c.reason})`);
     // Whatever ended the turn (the audio, the visitor's Continue), its captions show in full.
     if (c.responseId) pacer.end(c.responseId);
@@ -946,18 +975,57 @@ export default function AvatarPanel({
     try {
       const msg = JSON.parse(event.data);
       console.log('[WS] Message:', msg.type || 'unknown');
+      const responseId = msg.response?.id ?? msg.response_id;
+      const requestId = msg.response?.metadata?.narration_request_id;
+      if (msg.type === 'response.created' && requestId && requestId !== narrationRequestRef.current) {
+        ignoredResponsesRef.current.add(responseId);
+        if (ignoredResponsesRef.current.size > 64) ignoredResponsesRef.current.delete(ignoredResponsesRef.current.values().next().value!);
+        pacer.cancel(responseId);
+        return;
+      }
+      if (responseId && ignoredResponsesRef.current.has(responseId)) return;
+      if ((msg.type === 'demo.notice' || msg.type === 'demo.speaking') && msg.request_id && msg.request_id !== narrationRequestRef.current) return;
       playback.onServerEvent(msg);
       if (isDemoRef.current) {
         if (typeof msg.remaining_ms === 'number') syncDemoClock(msg.remaining_ms);
         // Captions follow the audio (contracts §4.3): the text of what is said, and when each word starts.
-        if (msg.type === 'demo.caption') pacer.caption(msg);
+        if (msg.type === 'demo.caption' && (msg.kind !== 'narration' || msg.slide === currentSlideRef.current)) pacer.caption(msg);
         else if (msg.type === 'response.audio_timestamp.delta' || msg.type === 'response.output_audio_timestamp.delta') pacer.word(msg);
         else if (msg.type === 'response.done' && msg.response?.status === 'cancelled') pacer.cancel(msg.response.id);
       }
+      if (!isDemoRef.current) {
+        if (msg.type === 'response.audio_transcript.delta' || msg.type === 'response.audio_transcript.done') {
+          const snapshot = playback.snapshot();
+          pacer.caption({
+            response_id: msg.response_id, text: msg.delta ?? msg.transcript ?? '',
+            final: msg.type.endsWith('.done'),
+            kind: snapshot?.kind === 'qa_answer' ? 'answer' : snapshot?.kind === 'qa_invite' ? 'invite' : 'narration',
+            slide: typeof snapshot?.meta === 'number' ? snapshot.meta : currentSlideRef.current,
+          });
+        } else if (msg.type === 'response.audio_timestamp.delta' || msg.type === 'response.output_audio_timestamp.delta') pacer.word(msg);
+      }
       if (handleQaMessage(msg)) return;
 
+      if (msg.type === 'demo.preparing') {
+        clearDemoTimer(setupTimerRef);
+        setStatus(`Preparing ${languageName(languageRef.current)} narration…`);
+        setupTimerRef.current = setTimeout(() => {
+          endDemoLocally(outcomeFor(DEMO_CLOSE_CODES.SESSION_ERROR, true));
+        }, Math.min(msg.remaining_ms ?? demoSecondsRef.current * 1000, demoSecondsRef.current * 1000));
+        return;
+      }
+      if (msg.type === 'error' && msg.error?.code === 'narration_preparation') {
+        preparationErrorRef.current = msg.error.message;
+      }
       // Demo-only acks / notices from the server-side message filter.
       if (msg.type === 'demo.started') {
+        if (!peerConnectionRef.current) {
+          clearDemoTimer(setupTimerRef);
+          setupTimerRef.current = setTimeout(() => {
+            setupTimerRef.current = null;
+            endDemoLocally(outcomeFor(DEMO_CLOSE_CODES.ABNORMAL, false));
+          }, DEMO_TIMING.setupTimeoutMs);
+        }
         // A server that sends no `protocol` speaks v1: no captions, no typed questions, no `demo.finish`.
         const v2 = typeof msg.protocol === 'number' && msg.protocol >= DEMO_PROTOCOL_VERSION;
         protocolV2Ref.current = v2;
@@ -1034,13 +1102,7 @@ export default function AvatarPanel({
       } else if ((msg.server_sdp || msg.sdp || msg.answer) && (!msg.type || msg.type === 'session.avatar.connected')) {
         handleAnswer(msg);
         retryCountRef.current = 0;
-        if (pendingReconnectSpeakRef.current) {
-          pendingReconnectSpeakRef.current = false;
-          setStatus('Reconnected — speaking in new language...');
-          scheduleSpeak(currentSlideRef.current, 1000);
-        } else {
-          progress('Connecting video…');
-        }
+        progress('Connecting video…');
       } else if (msg.type === 'error') {
         const errMsg = msg.error?.message || 'Unknown error';
         console.error('[WS] Error:', msg.error);
@@ -1133,7 +1195,9 @@ export default function AvatarPanel({
 
   const showOutcome = useCallback((next: DemoOutcomeInfo) => {
     trackDemoEnd(next);
-    setOutcome(next);
+    setOutcome(preparationErrorRef.current ? {
+      ...next, title: "The narration couldn't be prepared", detail: preparationErrorRef.current,
+    } : next);
     if (next.kind === 'quota') setQuotaBlocked(true);
     resolveRecording();
   }, [resolveRecording]);
@@ -1203,6 +1267,8 @@ export default function AvatarPanel({
 
   const startDemoSession = useCallback(() => {
     if (wsRef.current) return;
+    preparationErrorRef.current = null;
+    ignoredResponsesRef.current.clear();
     trackDemoStage('tap');
     sessionSeqRef.current += 1;
     const seq = sessionSeqRef.current;
@@ -1223,9 +1289,11 @@ export default function AvatarPanel({
     setRemainingQuestions(demoQa?.enabled ? demoQa.max_questions : null);
     void loadRecordingLists(); // warm the cache: the recording is what every ending offers
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${location.host}/ws/voice/demo?deck_id=${encodeURIComponent(presentation.id)}`);
+    const locale = demoLanguages?.includes(languageRef.current) ? `&language=${encodeURIComponent(languageRef.current)}` : '';
+    const ws = new WebSocket(`${protocol}//${location.host}/ws/voice/demo?deck_id=${encodeURIComponent(presentation.id)}${locale}`);
     wsRef.current = ws;
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       openedRef.current = true;
       trackDemoStage('ws_open');
       // No session.update: the server owns the whole demo session config.
@@ -1239,7 +1307,7 @@ export default function AvatarPanel({
         endDemoLocally(outcomeFor(DEMO_CLOSE_CODES.ABNORMAL, false));
       }, DEMO_TIMING.setupTimeoutMs);
     };
-    ws.onmessage = (event) => handleMessageRef.current(event);
+    ws.onmessage = (event) => { if (wsRef.current === ws) handleMessageRef.current(event); };
     ws.onerror = (e) => { console.error('[WS] Demo error:', e); };
     ws.onclose = (e) => {
       console.log('[WS] Demo closed:', e.code, e.reason);
@@ -1257,11 +1325,12 @@ export default function AvatarPanel({
         });
       }
     };
-  }, [presentation.id, teardownDemoMedia, startTicker, demoQa, resetDemoSession, endDemoLocally, showOutcome]);
+  }, [presentation.id, teardownDemoMedia, startTicker, demoQa, resetDemoSession, endDemoLocally, showOutcome, demoLanguages]);
 
   useEffect(() => { if (connected) setDemoConnecting(false); }, [connected]);
 
   const startSession = useCallback(async () => {
+    if (wsRef.current) return;
     if (isDemoRef.current) {
       startDemoSession();
       return;
@@ -1275,6 +1344,7 @@ export default function AvatarPanel({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (wsRef.current !== ws) return;
         console.log('[WS] Connected, sending session config with language:', languageRef.current);
         setStatus('Configuring avatar session...');
         startTicker();
@@ -1300,7 +1370,7 @@ export default function AvatarPanel({
       };
 
       // Use ref to always call the latest handleMessage (avoids stale closure)
-      ws.onmessage = (event) => handleMessageRef.current(event);
+      ws.onmessage = (event) => { if (wsRef.current === ws) handleMessageRef.current(event); };
 
       ws.onerror = (e) => {
         console.error('[WS] Error:', e);
@@ -1308,6 +1378,7 @@ export default function AvatarPanel({
       };
 
       ws.onclose = (e) => {
+        if (wsRef.current !== ws) return;
         console.log('[WS] Closed:', e.code, e.reason);
         const reason = e.reason || '';
         if (e.code === 4401 || e.code === 4403) {
@@ -1351,6 +1422,11 @@ export default function AvatarPanel({
   // Speak a specific slide by index — reads languageRef so it always uses the latest language
   const speakSlide = useCallback((slideIndex: number) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!isDemoRef.current && !narrationReadyRef.current) {
+      pendingSlideRef.current = slideIndex;
+      setStatus('Preparing narration in the selected language…');
+      return;
+    }
     const q = qaRef.current.phase;
     if (q !== 'idle' && q !== 'resumed' && q !== 'error' && q !== 'raised') return;
     if (q === 'raised') {
@@ -1359,12 +1435,15 @@ export default function AvatarPanel({
     }
     const pres = presentationRef.current;
     const slide = pres.slides[slideIndex];
+    if (!slide) return;
+    const requestId = newRequestId();
+    narrationRequestRef.current = requestId;
     if (isDemoRef.current) {
       // The server looks up and reads the stored narration for this slide;
       // the visitor never sends text. The length arrives with `demo.speaking`.
       playback.begin('slide', { chars: 0, meta: slideIndex });
       setStatus(`Presenting slide ${slideIndex + 1} of ${pres.slide_count}`);
-      wsRef.current.send(JSON.stringify({ type: 'demo.speak', slide: slide?.index ?? slideIndex }));
+      wsRef.current.send(JSON.stringify({ type: 'demo.speak', slide: slide.index ?? slideIndex, request_id: requestId }));
       return;
     }
     // If the slide has an embedded video, trigger auto-play and wait for it to end
@@ -1387,7 +1466,9 @@ export default function AvatarPanel({
     // Pre-translated notes come from the Cosmos DB cache (see services/narration.ts).
     const speakText = text;
     if (narration.fallbackOriginal) {
-      setStatus(`No cached translation for ${lang} — speaking original`);
+      setStatus(`Translation for ${languageName(lang)} is not ready. Choose another language or retry.`);
+      pendingSlideRef.current = slideIndex;
+      return;
     } else {
       setStatus(`Speaking slide ${slideIndex + 1} of ${pres.slide_count}...`);
     }
@@ -1407,7 +1488,7 @@ export default function AvatarPanel({
         content: [{ type: 'input_text', text: prompt }],
       },
     }));
-    wsRef.current.send(JSON.stringify({ type: 'response.create' }));
+    wsRef.current.send(JSON.stringify({ type: 'response.create', response: { metadata: { narration_request_id: requestId } } }));
     // Completion comes from the playback controller (data channel + analyser).
   }, [playback, takeRaisedQuestion, goNext, onRequestVideoAutoPlay]);
 
@@ -1418,11 +1499,13 @@ export default function AvatarPanel({
   useEffect(() => {
     if (!videoPlaying) return;
     if (!connected) return;
+    videoSlideRef.current = { deck: presentationRef.current.id, slide: currentSlideRef.current };
     clearAdvance();
     if (playback.activeKind === 'slide') playback.cancel();
     setStatus('Video playing — avatar paused');
     // Tell Azure to stop the current response immediately
     sendWs({ type: 'response.cancel' });
+    if (!isDemoRef.current) sendWs({ type: 'output_audio_buffer.clear' });
   }, [videoPlaying, connected, clearAdvance, playback, sendWs]);
 
   // Embedded slide video: advance only when it actually ended (not on pause).
@@ -1430,6 +1513,8 @@ export default function AvatarPanel({
     const wasPlaying = prevVideoPlayingRef.current;
     prevVideoPlayingRef.current = videoPlaying;
     if (!wasPlaying || videoPlaying || !presentingRef.current) return;
+    const source = videoSlideRef.current;
+    if (!source || source.deck !== presentationRef.current.id || source.slide !== currentSlideRef.current) return;
     const slideVideo = document.querySelector<HTMLVideoElement>('.slide-viewer video');
     if (slideVideo && !slideVideo.ended) {
       setStatus('Video paused — play it to continue the presentation');
@@ -1438,17 +1523,67 @@ export default function AvatarPanel({
     afterSlideNarration();
   }, [videoPlaying, afterSlideNarration]);
 
-  // Changing slide while the mic is open or an answer is pending cancels the question first.
-  const prevSlideForQaRef = useRef(currentSlide);
+  const previousSelectionRef = useRef({ deck: presentation.id, slide: currentSlide });
   useEffect(() => {
-    if (prevSlideForQaRef.current === currentSlide) return;
-    prevSlideForQaRef.current = currentSlide;
-    const phase = qaRef.current.phase;
-    if (phase === 'inviting' || phase === 'listening' || phase === 'thinking') {
-      cancelQa(false);
-      setStatus('Question cancelled — the slide changed');
+    const previous = previousSelectionRef.current;
+    previousSelectionRef.current = { deck: presentation.id, slide: currentSlide };
+    if (previous.deck !== presentation.id || previous.slide === currentSlide) return;
+    if (automaticSlideRef.current === currentSlide) {
+      automaticSlideRef.current = null;
+      return;
     }
-  }, [currentSlide, cancelQa]);
+    automaticSlideRef.current = null;
+    const shouldSpeak = connected && !pausedRef.current && (
+      presentingRef.current || playback.activeEpoch !== null || pendingSlideRef.current !== null || advanceTimerRef.current !== null
+    );
+    clearAdvance();
+    const generation = ++navigationGenerationRef.current;
+    narrationRequestRef.current = null;
+    if (qaRef.current.phase !== 'idle') cancelQa(false);
+    playback.cancel();
+    pacer.cancel();
+    setNarrationDone(null);
+    if (!connected) return;
+    sendWs({ type: 'response.cancel' });
+    if (!isDemo) sendWs({ type: 'output_audio_buffer.clear' });
+    if (!shouldSpeak) return;
+    pendingSlideRef.current = currentSlide;
+    setStatus('Switching to the selected slide…');
+    const started = monoNow();
+    const waitQuiet = () => {
+      if (generation !== navigationGenerationRef.current) return;
+      if (!playback.analyserLive || playback.quietForMs() >= 400) {
+        advanceTimerRef.current = null;
+        pendingSlideRef.current = null;
+        speakSlideRef.current(currentSlideRef.current);
+      } else if (monoNow() - started >= 3000) {
+        advanceTimerRef.current = null;
+        pendingSlideRef.current = null;
+        setStatus('The previous audio could not be stopped. Stop the presenter and try again.');
+      } else advanceTimerRef.current = setTimeout(waitQuiet, 100);
+    };
+    advanceTimerRef.current = setTimeout(waitQuiet, PRESENT_GAP_MS);
+  }, [currentSlide, presentation.id, connected, isDemo, cancelQa, clearAdvance, playback, pacer, sendWs]);
+
+  useEffect(() => {
+    if (!narrationReady || !connected || pendingSlideRef.current === null || advanceTimerRef.current) return;
+    const slide = pendingSlideRef.current;
+    pendingSlideRef.current = null;
+    speakSlideRef.current(slide);
+  }, [narrationReady, connected, presentation]);
+
+  useEffect(() => {
+    if (!connected || !reconnectModeRef.current.restore) return;
+    reconnectModeRef.current.restore = false;
+    presentingRef.current = reconnectModeRef.current.presenting;
+    setPresenting(presentingRef.current);
+    pausedRef.current = reconnectModeRef.current.paused;
+    setPaused(pausedRef.current);
+    if (pendingReconnectSpeakRef.current) {
+      pendingReconnectSpeakRef.current = false;
+      scheduleSpeak(currentSlideRef.current, PRESENT_GAP_MS);
+    }
+  }, [connected, scheduleSpeak]);
 
   const speak = useCallback(() => {
     ensureAudioContext();
@@ -1487,6 +1622,15 @@ export default function AvatarPanel({
   }, [playback, ensureAudioContext]);
 
   const stopSession = useCallback(() => {
+    ++navigationGenerationRef.current;
+    pendingSlideRef.current = null;
+    videoSlideRef.current = null;
+    narrationRequestRef.current = null;
+    pendingLanguageStartRef.current = false;
+    setLanguageWaiting(false);
+    pendingReconnectSpeakRef.current = false;
+    reconnectModeRef.current.restore = false;
+    pacer.reset();
     // Cancel any pending retry
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
@@ -1526,7 +1670,7 @@ export default function AvatarPanel({
     setDemoConnecting(false);
     setDemoEndsAt(null);
     setStatus('Disconnected');
-  }, [clearAdvance, sendWs, resetQa, playback, stopTicker, resetDemoSession, clearDemoTimer]);
+  }, [clearAdvance, sendWs, resetQa, playback, pacer, stopTicker, resetDemoSession, clearDemoTimer]);
 
   useEffect(() => { stopSessionRef.current = stopSession; }, [stopSession]);
 
@@ -1557,10 +1701,10 @@ export default function AvatarPanel({
   const autoStartedForRef = useRef<string | null>(null);
   const userDisconnectedRef = useRef(false);
   useEffect(() => {
-    if (!autoStart || !canUseAvatar || authBlock) return;
+    if (!autoStart || !canUseAvatar || authBlock || pendingLanguageStartRef.current) return;
     if (!connected) {
       // An explicit Disconnect must stick: only the Connect button reconnects then.
-      if (!userDisconnectedRef.current) startSessionRef.current();
+      if (!userDisconnectedRef.current && narrationReady) startSessionRef.current();
       return;
     }
     // Already connected — if presentation changed, auto-present from the current slide
@@ -1571,6 +1715,8 @@ export default function AvatarPanel({
       if (interrupted) {
         // Stop the previous deck's narration: generation and the audio already queued.
         playback.cancel();
+        narrationRequestRef.current = null;
+        ++navigationGenerationRef.current;
         sendWs({ type: 'response.cancel' });
         sendWs({ type: 'output_audio_buffer.clear' });
       }
@@ -1587,9 +1733,12 @@ export default function AvatarPanel({
         const started = monoNow();
         const waitQuiet = () => {
           const quiet = !playback.analyserLive || playback.quietForMs() >= 400;
-          if (quiet || monoNow() - started >= 3000) {
+          if (quiet) {
             advanceTimerRef.current = null;
             speakSlideRef.current(currentSlideRef.current);
+          } else if (monoNow() - started >= 3000) {
+            advanceTimerRef.current = null;
+            setStatus('The previous audio could not be stopped. Disconnect and try again.');
           } else {
             advanceTimerRef.current = setTimeout(waitQuiet, 100);
           }
@@ -1597,7 +1746,7 @@ export default function AvatarPanel({
         advanceTimerRef.current = setTimeout(waitQuiet, PRESENT_GAP_MS);
       }
     }
-  }, [autoStart, connected, presentation.id, canUseAvatar, authBlock, playback, sendWs, scheduleSpeak, clearAdvance]);
+  }, [autoStart, connected, presentation.id, canUseAvatar, authBlock, narrationReady, playback, sendWs, scheduleSpeak, clearAdvance]);
 
   // Test-only hooks (dev server / test builds): drive the playback controller
   // without real WebRTC. Compiled out of production builds.
@@ -1646,7 +1795,8 @@ export default function AvatarPanel({
   const statusText = status === 'Not connected' || (!connected && status === 'Disconnected') || (isDemo && (qaBusy || outcome))
     ? '' : status;
   const statusIsError = /^(Error|Connection (failed|closed)|Video connection|WebSocket connection failed|Could not)/.test(statusText);
-  const connecting = !connected && (demoConnecting || /^(Connecting|Configuring|Setting up|Starting|Avatar busy)/.test(status));
+  const connecting = !connected && (demoConnecting || languageWaiting || /^(Connecting|Configuring|Setting up|Starting|Avatar busy)/.test(status));
+  useEffect(() => { onSessionActiveChange?.(connected || connecting); }, [connected, connecting, onSessionActiveChange]);
   // The live demo owns the stage (starting it pauses an episode, see playback/exclusive.ts), and a parked episode that is
   // not playing has nothing to offer here: the bar would only cover the rail's own recording link. An episode that has
   // played on this page keeps its bar for the visit (pausing it there must not make the bar, and its focused Pause
@@ -1800,7 +1950,7 @@ export default function AvatarPanel({
   // the end of the page stays clear of it and keyboard focus never lands underneath it (WCAG 2.4.11).
   useEffect(() => {
     const el = dockRef.current;
-    if (!isDemo || !el || typeof ResizeObserver === 'undefined') return;
+    if (!el || typeof ResizeObserver === 'undefined') return;
     const root = document.documentElement;
     const update = () => {
       if (getComputedStyle(el).position === 'fixed') {
@@ -1846,13 +1996,13 @@ export default function AvatarPanel({
   );
   const demoControls = (
     <div className="avatar-rail__controls">
-      {!connected && !retryInCard && startButton}
-      {stalledButton}
+      {!connected && !demoConnecting && !retryInCard && startButton}
       {(connected || demoConnecting) && (
-        <Button data-testid="demo-stop" size={connected ? 'sm' : 'md'} variant="ghost" icon={Square} onClick={stopSession}>
+        <Button data-testid="demo-stop" variant="primary" className="avatar-rail__start" icon={Square} onClick={stopSession}>
           Stop
         </Button>
       )}
+      {stalledButton}
     </div>
   );
 
@@ -1876,7 +2026,6 @@ export default function AvatarPanel({
         )}
       </div>
       {/* The demo's countdown lives with its controls (in view on a phone, where they are a bar at the bottom). */}
-      {!isDemo && timing}
 
       <div className="stage avatar-rail__stage">
         <video ref={videoRef} className="avatar-rail__video" autoPlay playsInline />
@@ -1891,12 +2040,10 @@ export default function AvatarPanel({
         )}
       </div>
 
-      {connected && (
-        <div className="avatar-rail__host">
+        <div className="avatar-rail__host" aria-hidden={!connected} style={{ visibility: connected ? 'visible' : 'hidden' }}>
           <span className="avatar-rail__name">{hostName}</span>
           <span className="small muted">AI host · {languageName(language)}</span>
         </div>
-      )}
 
       {isDemo ? (
         <>
@@ -1914,6 +2061,8 @@ export default function AvatarPanel({
             />
           )}
           <div ref={dockRef} data-testid="demo-avatar-controls" role="group" aria-label="Live demo controls" className="avatar-rail__panel avatar-dock">
+            <div className="avatar-dock__actions">{demoControls}</div>
+            <div className="avatar-dock__content">
             {timing}
             {connected ? (
               <>
@@ -1948,11 +2097,9 @@ export default function AvatarPanel({
                 )}
                 {statusText && <p className="avatar-rail__status" role="status" data-testid="demo-status">{statusText}</p>}
                 {raiseHandPanel}
-                {demoControls}
               </>
             ) : (
               <>
-                {demoControls}
                 {quotaBlocked && (
                   <p id={quotaReasonId} className="avatar-rail__note" data-testid="demo-start-reason">
                     Today&rsquo;s live allowance has been reached.
@@ -1987,6 +2134,7 @@ export default function AvatarPanel({
                 {statusText && <p className="avatar-rail__status" role="status" data-testid="demo-status">{statusText}</p>}
               </>
             )}
+            </div>
           </div>
         </>
       ) : !auth.loading && (!canUseAvatar || authBlock) ? (
@@ -2006,20 +2154,27 @@ export default function AvatarPanel({
           )}
         </div>
       ) : (
-        <div className="avatar-rail__panel">
-          <div className="avatar-rail__controls">
+        <div ref={dockRef} className="avatar-rail__panel avatar-dock">
+          <div className="avatar-rail__controls avatar-dock__actions">
             {!connected ? (
-              <Button
+              connecting ? (
+                <Button className="avatar-rail__start avatar-session-stop" variant="primary" icon={Square}
+                  onClick={() => { userDisconnectedRef.current = true; stopSession(); }}>Stop</Button>
+              ) : <Button
                 variant="primary"
                 icon={Play}
                 className="avatar-rail__start"
+                disabled={!narrationReady}
                 onClick={() => { userDisconnectedRef.current = false; ensureAudioContext(); void startSession(); }}
               >
                 Connect avatar
               </Button>
             ) : (
               <>
-                <Button size="sm" icon={Mic} disabled={speaking || paused || qaBusy} onClick={speak}>
+                <Button className="avatar-session-stop" variant="primary" icon={PhoneOff} onClick={() => { userDisconnectedRef.current = true; stopSession(); }}>
+                  Disconnect
+                </Button>
+                <Button size="sm" icon={Mic} disabled={!narrationReady || speaking || paused || qaBusy} onClick={speak}>
                   Speak slide {currentSlide + 1}
                 </Button>
                 {speaking && paused ? (
@@ -2035,19 +2190,22 @@ export default function AvatarPanel({
                     Pause
                   </Button>
                 ) : !presenting ? (
-                  <Button size="sm" variant="primary" icon={Play} disabled={qaBusy} onClick={startPresenting}>
+                  <Button size="sm" variant="primary" icon={Play} disabled={!narrationReady || qaBusy} onClick={startPresenting}>
                     Present all
                   </Button>
                 ) : null}
                 {stalledButton}
-                <Button size="sm" variant="ghost" icon={PhoneOff} onClick={() => { userDisconnectedRef.current = true; stopSession(); }}>
-                  Disconnect
-                </Button>
               </>
             )}
           </div>
+          <div className="avatar-dock__content">
+          {timing}
+          {connected && <LiveCaptions view={captionView} announcement={announcement} lang={langAttr(language)} />}
+          {narrationError && <Alert tone="error">{narrationError}</Alert>}
+          {!narrationReady && !narrationError && <p role="status">Preparing {languageName(language)} narration…</p>}
           {raiseHandPanel}
           {statusLine}
+          </div>
         </div>
       )}
     </section>

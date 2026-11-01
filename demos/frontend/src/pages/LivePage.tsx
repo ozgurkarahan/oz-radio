@@ -6,11 +6,12 @@ import SlideViewer from '../components/SlideViewer';
 import AvatarPanel from '../components/AvatarPanel';
 import LanguageSelector from '../components/LanguageSelector';
 import QaChat from '../components/QaChat';
-import { getSlides, getTranslationsStatus, type Presentation } from '../services/api';
+import { getSlides, getTranslationsStatus, translateNotes, type Presentation } from '../services/api';
+import { narrationFor } from '../services/narration';
 import { initializeTeams } from '../services/teams';
 import { useAuth } from '../services/auth';
 import { AdminOnly, GatedPanel } from '../components/AuthGate';
-import { Alert, PageHeader, Spinner, humanizeTitle, pluralize } from '../ui';
+import { Alert, Button, PageHeader, Spinner, humanizeTitle, pluralize } from '../ui';
 import '../styles/pages/live.css';
 
 const EYEBROW = 'Create · Present live';
@@ -64,14 +65,38 @@ function LivePresenter() {
   }, []);
 
   const [translationStatus, setTranslationStatus] = useState<string | null>(null);
+  const [translationResult, setTranslationResult] = useState<{ key: string; error: string | null } | null>(null);
+  const [translationRetry, setTranslationRetry] = useState(0);
+  const translationKey = JSON.stringify([presentation?.id, presentation?.language, language,
+    presentation?.slides.map((s) => [s.index, s.notes, s.body, s.title])]);
+  const needsTranslation = !!presentation && language !== (presentation.language || 'en-US');
+  const narrationReady = !needsTranslation || (translationResult?.key === translationKey && !translationResult.error);
+  const narrationError = needsTranslation && translationResult?.key === translationKey ? translationResult.error : null;
 
-  // Re-fetch slides when language changes to pick up cached translations from CosmosDB
   useEffect(() => {
-    if (!presentation) return;
-    getSlides(presentation.id)
-      .then((fresh) => setPresentation(fresh))
-      .catch(() => {}); // silently ignore if backend unreachable
-  }, [language, presentation?.id]);
+    if (!presentation || !needsTranslation) return;
+    const controller = new AbortController();
+    setTranslationResult(null);
+    void translateNotes(presentation.id, language, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      const translations = new Map(result.translated_slides.map((s) => [s.index, s.translated_notes]));
+      const slides = presentation.slides.map((s) => ({
+        ...s, translated_notes: { ...s.translated_notes, [language]: translations.get(s.index) || '' },
+      }));
+      if (slides.some((s) => narrationFor(s, language, presentation.language).fallbackOriginal)) {
+        throw new Error('Some slides could not be translated. Please try again.');
+      }
+      setPresentation((current) => current?.id === presentation.id ? { ...current, slides } : current);
+      setTranslationResult({ key: translationKey, error: null });
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setTranslationResult({
+        key: translationKey, error: error instanceof Error ? error.message : 'Translation failed. Please try again.',
+      });
+    });
+    return () => controller.abort();
+    // Source-only key: receiving translated notes must not restart preparation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [translationKey, needsTranslation, translationRetry]);
 
   // Poll background batch-translation progress after a new upload.
   // When completed, re-fetch slides from Cosmos DB to get all translated_notes.
@@ -79,6 +104,7 @@ function LivePresenter() {
     if (!presentation) return;
     let cancelled = false;
     const poll = async () => {
+      if (cancelled) return;
       try {
         const status = await getTranslationsStatus(presentation.id);
         if (cancelled) return;
@@ -122,7 +148,7 @@ function LivePresenter() {
           back={{ onClick: () => { setPresentation(null); setCurrentSlide(0); }, label: 'Back to presentations' }}
           eyebrow={`${EYEBROW} · ${pluralize(presentation.slide_count ?? presentation.slides.length, 'slide')}`}
           title={deckTitle(presentation.filename)}
-          actions={<LanguageSelector value={language} onChange={setLanguage} variant="light" />}
+          actions={<LanguageSelector presenter value={language} onChange={setLanguage} variant="light" />}
         />
       )}
 
@@ -134,6 +160,7 @@ function LivePresenter() {
           </span>
         </Alert>
       )}
+      {narrationError && <Alert tone="error">{narrationError} <Button onClick={() => setTranslationRetry((n) => n + 1)}>Retry translation</Button></Alert>}
 
       {!presentation ? (
         <div className="live-start">
@@ -169,12 +196,15 @@ function LivePresenter() {
               videoPlaying={videoPlaying}
               onRequestVideoAutoPlay={() => setAutoPlayVideo(true)}
               presentationId={presentation.id}
+              narrationReady={narrationReady}
+              narrationError={narrationError}
             />
             <div className="live-presenter__qa">
               <AdminOnly action="chat with the presenter agent">
                 <QaChat
                   presentationId={presentation.id}
                   slideIndex={currentSlide}
+                  language={language}
                 />
               </AdminOnly>
             </div>

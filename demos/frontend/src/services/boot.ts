@@ -40,6 +40,7 @@ export interface BootDemo {
   qa: { enabled: boolean; max_questions: number };
   /** Live sessions left today (global budget); null = unknown or demo disabled. */
   remaining_today: number | null;
+  languages?: string[];
 }
 
 export interface BootLiveDeck {
@@ -144,6 +145,7 @@ export function normalizeBoot(raw: unknown): BootBlock | null {
       session_seconds: seconds,
       qa: { enabled: qa.enabled, max_questions: wholeNumber(qa.max_questions, 0) ?? 0 },
       remaining_today: wholeNumber(demo.remaining_today, 0),
+      ...(Array.isArray(demo.languages) ? { languages: demo.languages.filter((l): l is string => typeof l === 'string') } : {}),
     },
     live_demo_decks: decks,
     telemetry: normalizeTelemetry(raw.telemetry),
@@ -242,6 +244,7 @@ export async function fetchBootFallback(options: BootFallbackOptions = {}): Prom
         session_seconds: typeof cfg.session_seconds === 'number' ? cfg.session_seconds : 180,
         qa: { enabled: qa.enabled === true, max_questions: qa.max_questions },
         remaining_today: typeof cfg.remaining_today === 'number' ? cfg.remaining_today : null,
+        languages: cfg.languages,
       },
       live_demo_decks: enabled
         ? rows

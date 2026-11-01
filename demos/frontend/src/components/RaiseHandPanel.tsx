@@ -198,14 +198,14 @@ export default function RaiseHandPanel(props: Props) {
       {transcript && (phase === 'raised' || phase === 'sending' || phase === 'thinking' || phase === 'answering' || phase === 'resumed' || phase === 'error') && (
         <p className="raise-hand__question" data-testid="qa-transcript">
           <span className="eyebrow">Your question</span>
-          {transcript}
+          <span dir="auto" lang={lang}>{transcript}</span>
         </p>
       )}
 
       {answer && (phase === 'answering' || phase === 'resumed') && (
         <div className="raise-hand__answer" data-testid="qa-answer">
           <span className="eyebrow">Answer</span>
-          <p lang={lang}>{answer.text}</p>
+          <p lang={lang} dir="auto">{answer.text}</p>
           {source && <span className="small muted" data-testid="qa-answer-source">{source}</span>}
         </div>
       )}

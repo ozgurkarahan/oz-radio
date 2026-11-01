@@ -11,9 +11,12 @@ interface Props {
   /** Force the label visible or hidden regardless of `variant`. */
   hideLabel?: boolean;
   className?: string;
+  disabled?: boolean;
+  languages?: readonly string[];
+  presenter?: boolean;
 }
 
-// Languages with native DragonHD voices; others use multilingual en-US-Ava as fallback.
+// Voice selection belongs to each presenter or prerecorded-media pipeline.
 const LANGUAGES = [
   { code: 'en-US', label: 'English' },
   { code: 'fr-FR', label: 'French' },
@@ -27,14 +30,15 @@ const LANGUAGES = [
   { code: 'ar-SA', label: 'Arabic' },
 ];
 
-export default function LanguageSelector({ value, onChange, variant = 'dark', label = 'Language', hideLabel, className }: Props) {
+export default function LanguageSelector({ value, onChange, variant = 'dark', label = 'Language', hideLabel, className, disabled, languages, presenter }: Props) {
   const labelHidden = hideLabel ?? variant !== 'light';
   return (
-    <Field label={label} labelHidden={labelHidden} inline size="sm" className={['language-selector', className].filter(Boolean).join(' ')}>
-      <Select value={value} onChange={(e) => onChange(e.target.value)}>
-        {LANGUAGES.map((lang) => (
+    <Field label={label} labelHidden={labelHidden} inline size="sm" className={['language-selector', presenter && 'language-selector--presenter', className].filter(Boolean).join(' ')}>
+      <Select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+        {LANGUAGES.filter((lang) => !languages || languages.includes(lang.code)).map((lang) => (
           <option key={lang.code} value={lang.code}>{lang.label}</option>
         ))}
+        {presenter && <option value="kmr" disabled>Kurdish (Kurmanji) - voice unavailable</option>}
       </Select>
     </Field>
   );

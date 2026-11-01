@@ -13,6 +13,13 @@ LANGUAGE_NAMES = {
     "en-US": "English",
     "fr-FR": "French",
     "es-ES": "Spanish",
+    "ar-SA": "Arabic",
+    "de-DE": "German",
+    "ja-JP": "Japanese",
+    "zh-CN": "Chinese",
+    "it-IT": "Italian",
+    "pt-BR": "Portuguese",
+    "ko-KR": "Korean",
 }
 
 SYSTEM_PROMPT = (

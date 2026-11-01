@@ -357,8 +357,8 @@ test.describe('Regression — speaker notes read aloud', () => {
     await expect(page.getByTestId('slide-notes-fallback')).toHaveCount(0);
     await page.getByTestId('slide-next').click();
     await expect(page.getByTestId('slide-notes-text')).toHaveText(FR_NOTES[1]);
-    // Already cached: no translation request.
-    expect(calls.some((c) => c.path.endsWith('/translate-notes'))).toBe(false);
+    // The server checks that the cached translation still matches the source.
+    expect(calls.filter((c) => c.path.endsWith('/translate-notes'))).toHaveLength(1);
   });
 
   test('an uncached language is translated on demand (admin) and narrated', async ({ page }) => {

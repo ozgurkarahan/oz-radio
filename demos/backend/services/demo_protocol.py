@@ -113,6 +113,7 @@ MSG_ACTIVITY = "demo.activity"
 # Application message types (server -> client)
 MSG_PROXY_CONNECTED = "proxy.connected"
 MSG_STARTED = "demo.started"
+MSG_PREPARING = "demo.preparing"
 MSG_SPEAKING = "demo.speaking"
 MSG_NOTICE = "demo.notice"
 MSG_CAPTION = "demo.caption"

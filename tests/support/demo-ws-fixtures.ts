@@ -459,7 +459,7 @@ export async function mockDemoSocket(page: Page, o: DemoSocketOptions = {}): Pro
      * One spoken response: Azure's events, then (v2) the demo.caption mirror. Instantaneous unless `responseMs` is set, in
      * which case the words are spread over it and the response stays in flight until `response.done`.
      */
-    const speakTurn = (kind: DemoCaptionKind, slide: number | null, text: string, afterDone?: () => void) => {
+    const speakTurn = (kind: DemoCaptionKind, slide: number | null, text: string, afterDone?: () => void, requestId?: string) => {
       turnSeq += 1;
       const responseId = `resp_${turnSeq}`;
       const itemId = `item_${turnSeq}`;
@@ -474,7 +474,7 @@ export async function mockDemoSocket(page: Page, o: DemoSocketOptions = {}): Pro
       mock.items.push(itemId);
       const flight: Flight = { turn, createdAt: Date.now(), timers: new Set() };
       inflight.set(responseId, flight);
-      send({ type: AZ.RESPONSE_CREATED, response: { id: responseId } });
+      send({ type: AZ.RESPONSE_CREATED, response: { id: responseId, ...(requestId ? { metadata: { narration_request_id: requestId } } : {}) } });
       send({ type: AZ.OUTPUT_ITEM_ADDED, response_id: responseId, item: { id: itemId, role: 'assistant' } });
       const emitWord = (i: number) => {
         const w = words[i];
@@ -559,7 +559,7 @@ export async function mockDemoSocket(page: Page, o: DemoSocketOptions = {}): Pro
         slidesSpoken.add(slide);
         if (o.closeAt?.on === 'first-speak' && speaks === 1) later(0, () => closeWs(o.closeAt!.code, o.closeAt!.reason));
         if (slide === slideCount - 1) emitNarrationComplete();
-      });
+      }, msg.request_id);
     };
 
     /** An accepted question: `qa.transcript`, then `qa.answer` (state `answered`) and the avatar speaking it. While it runs the state is `processing`. */

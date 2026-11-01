@@ -43,6 +43,14 @@ class FakeDeckStore:
         self.docs[doc["id"]] = copy.deepcopy(doc)
         return True
 
+    def read_doc(self, pid):
+        return self.get_presentation(pid), str(len(self.saved))
+
+    def write_doc(self, doc, etag):
+        if etag != str(len(self.saved)):
+            return False
+        return self.save_presentation(doc)
+
 
 @pytest.fixture
 def store(monkeypatch):
@@ -102,16 +110,10 @@ def test_translate_notes_rejects_bad_language(client, easyauth, store):
 
 
 def test_translate_notes_translates_missing_and_caches(client, easyauth, store, monkeypatch):
-    import routers.decks as decks
-
-    monkeypatch.setattr(decks, "get_openai_client", lambda cfg: object())
-    calls: list[tuple[str, str]] = []
-
-    def fake_translate(_client, text, lang, _deployment):
-        calls.append((text, lang))
-        return f"{text}-{lang}"
-
-    monkeypatch.setattr(decks, "translate_text", fake_translate)
+    from services import presenter_narration
+    from tests.test_presenter_narration import Translator
+    translator = Translator()
+    monkeypatch.setattr(presenter_narration, "async_client", lambda _cfg: translator)
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
 
     url = f"/api/decks/{DECK_PRIV}/translate-notes"
@@ -119,24 +121,24 @@ def test_translate_notes_translates_missing_and_caches(client, easyauth, store, 
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["cached"] is False
-    assert body["translated_notes"] == {"0": "NOTES-0-es-ES", "1": "NOTES-1-es-ES"}
-    assert sorted(calls) == [("NOTES-0", "es-ES"), ("NOTES-1", "es-ES")]
+    assert body["translated_notes"] == {"0": "Translated NOTES-0", "1": "Translated NOTES-1", "2": "Translated Empty"}
+    assert sorted(c["messages"][1]["content"] for c in translator.calls) == ["Empty", "NOTES-0", "NOTES-1"]
     saved = store.docs[DECK_PRIV]["slides"]
-    assert saved[0]["translated_notes"]["es-ES"] == "NOTES-0-es-ES"
+    assert saved[0]["translated_notes"]["es-ES"] == "Translated NOTES-0"
     assert saved[0]["translated_notes"]["fr-FR"] == "NOTES-FR-0"
-    assert saved[1]["translated_notes"] == {"es-ES": "NOTES-1-es-ES"}
-    assert "translated_notes" not in saved[2]
+    assert saved[1]["translated_notes"] == {"es-ES": "Translated NOTES-1"}
+    assert saved[2]["translated_notes"] == {"es-ES": "Translated Empty"}
     assert store.docs[DECK_PRIV]["source"] == "deck"
 
     # Second call is served from the cache: no translation, no extra save.
-    calls.clear()
+    translator.calls.clear()
     n_saved = len(store.saved)
     r = client.post(url, json={"target_language": "es-ES"}, headers=easyauth())
-    assert r.json()["cached"] is True and calls == [] and len(store.saved) == n_saved
+    assert r.json()["cached"] is True and translator.calls == [] and len(store.saved) == n_saved
 
     # The admin deck payload now exposes the cached translation.
     slide = client.get(f"/api/decks/{DECK_PRIV}", headers=easyauth()).json()["slides"][1]
-    assert slide["translated_notes"] == {"es-ES": "NOTES-1-es-ES"}
+    assert slide["translated_notes"] == {"es-ES": "Translated NOTES-1"}
 
 
 def test_translate_notes_unknown_deck(client, easyauth, store):

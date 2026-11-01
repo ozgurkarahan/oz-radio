@@ -118,6 +118,7 @@ class Turn {
 
 export class CaptionPacer {
   private readonly turns = new Map<string, Turn>();
+  private readonly cancelled = new Set<string>();
   private shownId: string | null = null;
   private last: CaptionView | null = null;
   private readonly now: () => number;
@@ -133,6 +134,7 @@ export class CaptionPacer {
   /** `demo.caption`: a delta to append, or (final) the complete text that replaces the deltas. */
   caption(m: CaptionMessage): void {
     if (typeof m.response_id !== 'string' || typeof m.text !== 'string') return;
+    if (this.cancelled.has(m.response_id)) return;
     const t = this.turnFor(m.response_id);
     t.kind = m.kind;
     t.slide = m.slide;
@@ -143,6 +145,7 @@ export class CaptionPacer {
 
   /** `response.audio_timestamp.delta`: the word `text` starts `audio_offset_ms` into the turn's audio. */
   word(m: CaptionWordMessage): void {
+    if (this.cancelled.has(m.response_id)) return;
     const offset = Number(m.audio_offset_ms);
     if (typeof m.response_id !== 'string' || typeof m.text !== 'string' || !Number.isFinite(offset)) return;
     this.turnFor(m.response_id).words.push({ text: m.text, offsetMs: Math.max(0, offset) });
@@ -151,6 +154,7 @@ export class CaptionPacer {
 
   /** The avatar started speaking this turn (TURN_START, or the first audible sample) at `at` (the host's clock). */
   start(responseId: string, at: number = this.now()): void {
+    if (this.cancelled.has(responseId)) return;
     const t = this.turnFor(responseId);
     if (t.startedAt === null) t.startedAt = at;
     this.shownId = responseId;
@@ -171,13 +175,17 @@ export class CaptionPacer {
   /** The turn was cancelled: its captions are cleared. */
   cancel(responseId?: string | null): void {
     const id = responseId ?? this.shownId;
-    if (!id || !this.turns.delete(id)) return;
+    if (!id) return;
+    this.cancelled.add(id);
+    if (this.cancelled.size > 64) this.cancelled.delete(this.cancelled.values().next().value!);
+    this.turns.delete(id);
     if (this.shownId === id) this.shownId = null;
     this.refresh();
   }
 
   /** Forget everything (a new session). */
   reset(): void {
+    this.cancelled.clear();
     this.turns.clear();
     this.shownId = null;
     this.refresh();

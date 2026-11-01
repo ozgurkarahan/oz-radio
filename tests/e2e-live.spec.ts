@@ -654,6 +654,57 @@ test.describe('@admin live presenter', () => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════
+// H — public Arabic preparation and manual interruption
+// ═════════════════════════════════════════════════════════════════════════
+test('H: Arabic public narration prepares, plays real media, and follows a manual slide change', async ({ browser }) => {
+  test.setTimeout(6 * 60_000);
+  const admin = await newInstrumentedContext(browser, true);
+  const ctx = await newInstrumentedContext(browser, false);
+  const page = await ctx.newPage();
+  attachConsole(page, 'H-arabic');
+  try {
+    const deckId = await uploadDeckViaApi(admin.request, DEMO_DECK);
+    for (const [action, data] of [['publish', { published: true }], ['live-demo', { enabled: true }]] as const) {
+      const response = await admin.request.post(`/api/decks/${deckId}/${action}`, { data });
+      expect(response.ok(), await response.text()).toBeTruthy();
+    }
+    await page.goto(`/decks/${deckId}/present`);
+    await page.getByLabel('Language', { exact: true }).selectOption('ar-SA');
+    const startBox = await page.getByTestId('demo-start').boundingBox();
+    await connectAvatar(page, true, 1);
+    await waitNarrating(page, 2000);
+    await expectMediaFlowing(page);
+    await expect(page.getByTestId('live-captions-text')).toContainText(/[\u0600-\u06ff]/);
+    const stop = page.getByTestId('demo-stop');
+    expect(Math.abs((await stop.boundingBox())!.y - startBox!.y)).toBeLessThanOrEqual(2);
+    const changedAt = await pageNow(page);
+    await page.getByTestId('slide-next').click();
+    await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 of 5');
+    await expect.poll(async () => (await timeline(page)).events.some((e) =>
+      e.t >= changedAt && e.kind === 'ws.in' && e.type === 'demo.speaking' && e.slide === 1),
+    { timeout: 15_000 }).toBe(true);
+    await waitNarrating(page, 1500);
+    await expect(page.getByTestId('live-captions-text')).toHaveAttribute('data-slide', '1');
+    await expect(page.getByTestId('live-captions-text')).toContainText(/[\u0600-\u06ff]/);
+    const tl = await timeline(page);
+    expect(tl.events.some((e) => e.type === 'demo.preparing')).toBe(true);
+    expect(tl.events.some((e) => e.t >= changedAt && e.kind === 'ws.out' && e.type === 'response.cancel')).toBe(true);
+    const quietAt = firstQuietRun(tl.levels, changedAt, 300);
+    expect(quietAt, 'old audio is cleared before selected-slide narration').not.toBeNull();
+    expect(quietAt! - changedAt, 'manual interruption is bounded').toBeLessThan(3000);
+    const voice = tl.events.find((e) => e.type === 'session.updated' && e.voice);
+    expect(String(voice?.voice)).toMatch(/^ar-SA-(Zariyah|Hamed)Neural$/);
+    await page.screenshot({ path: path.join(EVIDENCE, 'H-arabic.png') });
+    await stop.click();
+    await expect(page.getByLabel('Language', { exact: true })).toBeEnabled();
+  } finally {
+    saveJson('H-arabic-timeline.json', await timeline(page).catch(() => null));
+    await ctx.close();
+    await admin.close();
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════
 // D — anonymous public demo
 // ═════════════════════════════════════════════════════════════════════════
 test.describe('@demo anonymous live demo', () => {

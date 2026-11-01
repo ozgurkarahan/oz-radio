@@ -275,6 +275,7 @@ export class AvatarPlayback {
     const itemId = str(msg.item?.id) ?? str(msg.item_id);
     switch (type) {
       case 'response.created': {
+        if (responseId && this.retired.includes(responseId)) return;
         const t = this.current;
         if (t && t.phase !== 'cancelled' && t.phase !== 'done' && !t.responseId) {
           t.responseId = responseId;

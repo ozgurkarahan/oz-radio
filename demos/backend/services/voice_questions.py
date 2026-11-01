@@ -57,6 +57,7 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 QA_MODES = ("after_slide", "now")
 
 INVITES: dict[str, str] = {
+    "ar": "تفضل، أنا أستمع إليك.",
     "en": "Go ahead, I'm listening.",
     "fr": "Allez-y, je vous écoute.",
     "es": "Adelante, le escucho.",

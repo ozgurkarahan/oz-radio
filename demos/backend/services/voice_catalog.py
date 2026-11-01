@@ -32,6 +32,8 @@ _LEGACY_VOICES = {
     "en-US-AvaMultilingualNeural",
     "fr-FR-DeniseNeural",
     "es-ES-ElviraNeural",
+    "ar-SA-ZariyahNeural",
+    "ar-SA-HamedNeural",
 }
 
 ALLOWED_VOICE_IDS: frozenset[str] = frozenset({v[0] for v in HD_VOICES} | _LEGACY_VOICES)

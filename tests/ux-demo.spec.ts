@@ -254,8 +254,8 @@ test.describe('start flow (C3.1)', () => {
     expect(seen.texts[0].text).toBe('Starting the avatar…');
     expect(seen.texts[0].at - seen.clickAt, 'first progress text, ms after the tap').toBeLessThan(1000);
     for (const { text } of seen.texts) expect(text).not.toMatch(/azure|voice api|video connection|setting up|websocket/i);
-    await expect(page.getByTestId('demo-start')).toHaveText('Starting…');
-    await expect(page.getByTestId('demo-start')).toBeDisabled();
+    await expect(page.getByTestId('demo-start')).toHaveCount(0);
+    await expect(page.getByTestId('demo-stop')).toBeEnabled();
   });
 
   test('[C3.1] the visitor sees the deck title, never an uploaded file name, and the tab is named after the deck', async ({ page }) => {
@@ -393,7 +393,14 @@ test.describe('captions (C3.4, P1-1)', () => {
       const due = wordsDue(turn.words, target);
       await expect(box, `words after ${target} ms`).toHaveText(turn.words.slice(0, due).map((w) => w.text).join(' '));
       if (target === 1500) {
-        await expect(box, 'the captions are on the first screen of a 1280×720 window').toBeInViewport({ ratio: 1 });
+        const geometry = await page.evaluate(() => ({
+          viewport: innerHeight, scroll: scrollY,
+          boxes: ['.avatar-rail', '.avatar-rail__stage', '.avatar-dock', '.avatar-dock__content', '.live-captions__text'].map((selector) => {
+            const el = document.querySelector(selector)!;
+            return { selector, rect: el.getBoundingClientRect().toJSON(), scrollHeight: el.scrollHeight };
+          }),
+        }));
+        await expect(box, `captions must fit the first screen: ${JSON.stringify(geometry)}`).toBeInViewport({ ratio: 1 });
         await shot(page, testInfo, 'desktop-captions');
       }
     }

@@ -151,11 +151,12 @@ export interface TranslateDeckNotesResponse {
 }
 
 /** Admin only: translate a deck's speaker notes into `language` (cached server-side in Cosmos). */
-export async function translateDeckNotes(deckId: string, language: string): Promise<TranslateDeckNotesResponse> {
+export async function translateDeckNotes(deckId: string, language: string, signal?: AbortSignal): Promise<TranslateDeckNotesResponse> {
   const r = await fetch(`${API}/decks/${encodeURIComponent(deckId)}/translate-notes`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ target_language: language }),
+    signal,
   });
   if (!r.ok) throw new Error(await safeText(r));
   return r.json();
@@ -168,7 +169,7 @@ export async function translateDeckNotes(deckId: string, language: string): Prom
  */
 export function deckNeedsNotesTranslation(deck: DeckDetail | null, language: string): boolean {
   if (!deck || language === (deck.language || 'en-US')) return false;
-  return (deck.slides ?? []).some((s) => isAdminSlide(s) && !!s.notes?.trim() && !s.translated_notes?.[language]);
+  return (deck.slides ?? []).some((s) => isAdminSlide(s) && !!(s.notes?.trim() || s.body?.trim() || s.title?.trim()) && !s.translated_notes?.[language]?.trim());
 }
 
 /** Return a copy of `deck` with `translations` merged into each slide's `translated_notes[language]`. */
@@ -244,8 +245,15 @@ export const DECK_LANGUAGE_LABELS: Record<string, string> = {
   'ja-JP': '🇯🇵 日本語',
 };
 
-const MALE_VOICE_NAMES = ['Andrew', 'Remy', 'Tristan', 'Florian', 'Alessio', 'Macerio', 'Yunfan', 'Masaru'];
-const FEMALE_VOICE_NAMES = ['Ava', 'Vivienne', 'Ximena', 'Seraphina', 'Isabella', 'Thalita', 'Xiaochen', 'Nanami'];
+/** Live-only additions: do not change the prerecorded video/podcast catalogs. */
+export const PRESENTER_VOICES: DeckVoice[] = [
+  ...DECK_VOICES,
+  { id: 'ar-SA-ZariyahNeural', display_name: 'Zariyah', language: 'ar-SA', gender: 'female' },
+  { id: 'ar-SA-HamedNeural', display_name: 'Hamed', language: 'ar-SA', gender: 'male' },
+];
+
+const MALE_VOICE_NAMES = ['Andrew', 'Remy', 'Tristan', 'Florian', 'Alessio', 'Macerio', 'Yunfan', 'Masaru', 'Hamed'];
+const FEMALE_VOICE_NAMES = ['Ava', 'Vivienne', 'Ximena', 'Seraphina', 'Isabella', 'Thalita', 'Xiaochen', 'Nanami', 'Zariyah'];
 
 /** Gender of a known DragonHD voice id, or null if unknown. */
 export function voiceGender(voice: string): 'male' | 'female' | null {
@@ -274,10 +282,10 @@ export function avatarForVoice(voice: string, avatars: AvatarInfo[], fallback = 
  * An explicitly chosen voice would otherwise win over the language server-side.
  */
 export function voiceForLanguage(currentVoice: string, language: string): string {
-  const current = DECK_VOICES.find((v) => v.id === currentVoice);
+  const current = PRESENTER_VOICES.find((v) => v.id === currentVoice);
   if (current?.language === language) return currentVoice;
   const gender = current?.gender ?? voiceGender(currentVoice) ?? 'female';
-  const native = DECK_VOICES.filter((v) => v.language === language);
+  const native = PRESENTER_VOICES.filter((v) => v.language === language);
   const pick = native.find((v) => v.gender === gender) ?? native[0]
     ?? DECK_VOICES.find((v) => v.language === 'en-US' && v.gender === gender);
   return pick?.id ?? currentVoice;

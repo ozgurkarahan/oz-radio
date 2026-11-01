@@ -158,6 +158,113 @@ def test_demo_ws_happy_path_uses_deck_language_and_speak_cap(client, demo_on):
     assert DEMO_SESSIONS.active == 0
 
 
+def test_unsupported_language_is_rejected_without_spending_admission(client, demo_on, monkeypatch):
+    monkeypatch.setenv("DEMO_DAILY_SESSIONS_PER_IP", "1")
+    with client.websocket_connect(_url(extra="&language=kmr"), headers=ORIGIN) as ws:
+        error = ws.receive_json()
+        assert error["error"]["code"] == "narration_preparation"
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_text()
+        assert exc.value.code == 1011
+    assert not demo_on
+    _run_session(client)
+
+
+def test_language_preparation_uses_admitted_session_and_remaining_deadline(client, demo_on, app_module, monkeypatch):
+    from security import DEMO_SESSIONS
+    async def prepare(ws, deck, language, config, store, deadline):
+        assert DEMO_SESSIONS.active == 1 and language == "ar-SA"
+        await asyncio.sleep(0.03)
+        return [{**s, "notes": f"Translated {i}"} for i, s in enumerate(deck["slides"])]
+    monkeypatch.setattr(app_module, "prepare_demo_session", prepare)
+    with client.websocket_connect(_url(extra="&language=ar-SA"), headers=ORIGIN) as ws:
+        preparing = ws.receive_json()
+        assert preparing["type"] == "demo.preparing" and preparing["language"] == "ar-SA"
+        started = ws.receive_json()
+        assert started["type"] == "demo.started" and started["language"] == "ar-SA"
+        assert 0 < started["remaining_ms"] < preparing["remaining_ms"]
+        assert started["narration_chars"] == [12, 12, 12, 12]
+        assert ws.receive_json()["type"] == "proxy.connected"
+    assert demo_on[0]["language"] == "ar-SA" and demo_on[0]["qa"].language == "ar-SA"
+    assert demo_on[0]["qa"].slides == SLIDES  # original grounded evidence; output language is selected
+    assert DEMO_SESSIONS.active == 0
+
+
+def test_failed_preparation_never_connects_or_speaks_original_language(client, demo_on, app_module, monkeypatch):
+    from services.presenter_narration import PreparationError
+    async def prepare(*args):
+        raise PreparationError("Translation timed out. Please try again.")
+    monkeypatch.setattr(app_module, "prepare_demo_session", prepare)
+    with client.websocket_connect(_url(extra="&language=es-ES"), headers=ORIGIN) as ws:
+        assert ws.receive_json()["type"] == "demo.preparing"
+        assert ws.receive_json()["error"]["message"] == "Translation timed out. Please try again."
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_text()
+        assert exc.value.code == 1011
+    assert not demo_on
+    from security import DEMO_SESSIONS
+    assert DEMO_SESSIONS.active == 0
+
+
+def test_stop_during_preparation_releases_slot_and_cancels_pending_work(client, demo_on, monkeypatch):
+    import threading
+    from services import presenter_narration
+    from security import DEMO_SESSIONS
+    cancelled = threading.Event()
+    async def prepare(*args, **kwargs):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            cancelled.set()
+    monkeypatch.setattr(presenter_narration, "prepare_narration", prepare)
+    with client.websocket_connect(_url(extra="&language=es-ES"), headers=ORIGIN) as ws:
+        assert ws.receive_json()["type"] == "demo.preparing"
+        ws.send_json({"type": "demo.finish"})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 4001
+        assert cancelled.wait(2)
+    assert not demo_on and DEMO_SESSIONS.active == 0
+
+
+def test_request_metadata_is_narrow_and_public_captions_match_cancelled_requests():
+    from services.voice_proxy import DemoSession, sanitize_client_message, speak_messages
+    sent = json.loads(sanitize_client_message(json.dumps({
+        "type": "response.create", "response": {"voice": "evil", "instructions": "evil",
+        "metadata": {"narration_request_id": "slide-1", "arbitrary": "evil"}},
+    })))
+    assert sent == {"type": "response.create", "response": {"metadata": {"narration_request_id": "slide-1"}}}
+    assert json.loads(speak_messages("Narration", "slide-1")[1]) == sent
+    session = DemoSession([0, 1])
+    session.expect("narration", 0, "old")
+    session.on_cancel_requested()
+    session.expect("narration", 1, "new")
+    # Azure can create the newer response before delivering the old response's delayed events.
+    session.on_azure_event({"type": "response.created", "response": {"id": "r-new", "metadata": {"narration_request_id": "new"}}})
+    session.on_azure_event({"type": "response.created", "response": {"id": "r-old", "metadata": {"narration_request_id": "old"}}})
+    assert session.on_azure_event({"type": "response.audio_transcript.done", "response_id": "r-old", "transcript": "Discard me"}) == []
+    caption = session.on_azure_event({"type": "response.audio_transcript.done", "response_id": "r-new", "transcript": "Selected slide"})
+    assert caption[0]["slide"] == 1 and caption[0]["text"] == "Selected slide"
+
+@pytest.mark.parametrize("late", [
+    {"type": "response.done", "response": {"id": "first", "status": "completed"}},
+    {"type": "response.created", "response": {"id": "first"}},
+    {"type": "response.done", "response": {"id": "unknown", "status": "completed"}},
+    {"type": "response.done", "response": {"id": "unknown", "metadata": {"narration_request_id": "old"}}},
+])
+def test_late_response_cannot_consume_a_new_tagged_narration(late):
+    from services.voice_proxy import DemoSession
+    session = DemoSession([0, 1])
+    session.expect("narration", 0, "old")
+    session.on_azure_event({"type": "response.created", "response": {"id": "first", "metadata": {"narration_request_id": "old"}}})
+    session.on_azure_event({"type": "response.done", "response": {"id": "first", "status": "completed"}})
+    session.expect("narration", 1, "new")
+    assert session.on_azure_event(late) == []
+    session.on_azure_event({"type": "response.created", "response": {"id": "second", "metadata": {"narration_request_id": "new"}}})
+    caption = session.on_azure_event({"type": "response.audio_transcript.done", "response_id": "second", "transcript": "New slide"})
+    assert caption[0]["slide"] == 1
+
+
 def test_demo_ws_does_not_require_or_consume_admin_capacity(client, demo_on, monkeypatch):
     from security import VOICE_SESSIONS
 
@@ -340,11 +447,12 @@ def test_demo_max_speaks(monkeypatch):
 def test_demo_config_shape(client, monkeypatch):
     monkeypatch.setenv("AUTH_MODE", "easyauth")
     qa_off = {"enabled": False, "max_questions": 2, "max_audio_seconds": 15}
-    assert client.get("/api/demo/config").json() == {"enabled": False, "session_seconds": 180, "qa": qa_off}
+    languages = ["en-US", "fr-FR", "es-ES", "ar-SA"]
+    assert client.get("/api/demo/config").json() == {"enabled": False, "session_seconds": 180, "qa": qa_off, "languages": languages}
     monkeypatch.setenv("PUBLIC_DEMO_ENABLED", "true")
     monkeypatch.setenv("DEMO_SESSION_SECONDS", "120")
     body = client.get("/api/demo/config").json()
-    assert body == {"enabled": True, "session_seconds": 120, "remaining_today": 20, "qa": qa_off}
+    assert body == {"enabled": True, "session_seconds": 120, "remaining_today": 20, "qa": qa_off, "languages": languages}
     # Q&A on: the effective session cap becomes DEMO_QA_SESSION_SECONDS.
     monkeypatch.setenv("DEMO_QA_ENABLED", "true")
     monkeypatch.setenv("DEMO_QA_MAX_QUESTIONS", "3")
@@ -465,7 +573,9 @@ def test_filter_forwards_sdp_offer_once_and_validates():
 
 def test_filter_forwards_response_cancel():
     flt, _ = _flt()
-    assert flt.handle(json.dumps({"type": "response.cancel", "x": 1})) == ([json.dumps({"type": "response.cancel"})], [])
+    assert flt.handle(json.dumps({"type": "response.cancel", "x": 1})) == (
+        [json.dumps({"type": "response.cancel"}), json.dumps({"type": "output_audio_buffer.clear"})], []
+    )
 
 
 def test_filter_accepts_demo_activity_and_never_forwards_it():
@@ -630,6 +740,7 @@ def test_handle_demo_proxy_end_to_end(monkeypatch):
         json.dumps({"type": "session.avatar.connect", "client_sdp": sdp}),
         *_expected_speak("Welcome to the stored notes."),
         json.dumps({"type": "response.cancel"}),
+        json.dumps({"type": "output_audio_buffer.clear"}),
     ]
     assert client.out[0]["type"] == "proxy.connected"
     assert {"type": "demo.speaking", "slide": 0, "chars": 28, "remaining": 1} in client.out

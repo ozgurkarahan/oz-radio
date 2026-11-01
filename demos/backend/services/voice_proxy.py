@@ -51,7 +51,7 @@ VOICE_CONFIG: Dict[str, Dict[str, str]] = {
     "it-IT": {"voice": "en-US-Ava:DragonHDLatestNeural",        "name": "Italian"},
     "pt-BR": {"voice": "en-US-Ava:DragonHDLatestNeural",        "name": "Portuguese"},
     "ko-KR": {"voice": "en-US-Ava:DragonHDLatestNeural",        "name": "Korean"},
-    "ar-SA": {"voice": "en-US-Ava:DragonHDLatestNeural",        "name": "Arabic"},
+    "ar-SA": {"voice": "ar-SA-ZariyahNeural",                 "name": "Arabic"},
 }
 
 
@@ -180,6 +180,8 @@ def demo_voice_for(language: str, gender: Optional[str]) -> str:
     """Allowlisted default voice for ``language``, gender-matched to the
     avatar when an HD voice of that gender exists for the language."""
     lang = language if language in VOICE_CONFIG else "en-US"
+    if lang == "ar-SA":
+        return "ar-SA-HamedNeural" if gender == "male" else "ar-SA-ZariyahNeural"
     default = VOICE_CONFIG[lang]["voice"]
     if gender and avatar_registry.gender_from_voice(default) != gender:
         for vid, _name, vlang, vgender in HD_VOICES:
@@ -240,7 +242,7 @@ def demo_narration_chars(slides: list[Dict[str, Any]]) -> list[int]:
     return [len(slide_narration(by_index[i])) for i in sorted(by_index)]
 
 
-def speak_messages(text: str) -> list[str]:
+def speak_messages(text: str, request_id: Optional[str] = None) -> list[str]:
     """Client→Azure messages that make the avatar narrate ``text``
     (mirrors AvatarPanel.speakSlide exactly)."""
     return [
@@ -252,7 +254,9 @@ def speak_messages(text: str) -> list[str]:
                 "content": [{"type": "input_text", "text": SPEAK_PROMPT.format(text=text)}],
             },
         }),
-        json.dumps({"type": "response.create"}),
+        json.dumps({"type": "response.create", **(
+            {"response": {"metadata": {"narration_request_id": request_id}}} if request_id else {}
+        )}),
     ]
 
 
@@ -370,7 +374,7 @@ class DemoMessageFilter:
         if msg_type == "session.avatar.connect":
             return self._sdp(msg), []
         if msg_type == "response.cancel":
-            return [_CANCEL_MESSAGE], []
+            return [_CANCEL_MESSAGE, json.dumps({"type": "output_audio_buffer.clear"})], []
         if msg_type == dp.MSG_FINISH:
             self.finish_requested = True
             return [], []
@@ -427,7 +431,7 @@ class DemoMessageFilter:
             ack["remaining_ms"] = self._remaining_ms()
         if rid is not None:
             ack["request_id"] = rid
-        return speak_messages(text), [ack]
+        return speak_messages(text, rid), [ack]
 
 
 # ---------------------------------------------------------------------------
@@ -463,12 +467,11 @@ class _Turn:
 class DemoSession:
     """What the proxy derives from the avatar's events in one demo session.
 
-    * **Captions.** The proxy keeps a FIFO of what it asked the avatar to say (:meth:`expect`: a narration and its
-      slide, the voice invite, an answer). Each ``response.created`` binds the oldest entry; the transcript events
-      of that response are mirrored as ``demo.caption``. An Azure ``error`` event, or a ``response.done`` of a
-      response that was never bound, drops the oldest unbound entry. The caption text always comes from the
-      response's own transcript: a mislabelled kind or slide is the worst a race can cause. A response the browser
-      cancelled gets no more captions (so never a final one).
+    * **Captions.** ``response.created`` binds narration by request metadata; legacy clients and server-owned
+      Q&A use a FIFO (:meth:`expect`). Transcript events become ``demo.caption``. Unbound ``response.done``
+      retires only matching pending work, and duplicate completed responses are ignored. Azure ``error`` drops
+      the oldest pending entry. Caption text always comes from the response's own transcript. Cancelled turns
+      get no more captions (including final ones).
     * **Narration complete.** ``demo.narration_complete`` once, when the response of the last slide completes, or
       right after that slide's ``empty_slide`` notice.
     * **Idle clock.** Once the narration is complete the session may close with ``CLOSE_IDLE`` when no avatar
@@ -500,8 +503,9 @@ class DemoSession:
         self._chars_per_second = float(dp.NARRATION_CHARS_PER_SECOND)
         self._activity_min_seconds = float(dp.ACTIVITY_MIN_INTERVAL_SECONDS)
         self._announce_min_delta = float(dp.IDLE_ANNOUNCE_MIN_DELTA_SECONDS)
-        self._pending: deque[tuple[str, Optional[int], float]] = deque()   # asked for, not yet created
+        self._pending: deque[tuple[Optional[str], Optional[int], float, Optional[str]]] = deque()
         self._responses: Dict[str, _Turn] = {}                              # created, not yet done
+        self._retired: deque[str] = deque(maxlen=64)
         self._spoken: set[int] = set()
         self._complete_sent = False
         self._idle_deadline: Optional[float] = None
@@ -510,14 +514,15 @@ class DemoSession:
         self._audible_end = 0.0
 
     # -- what the proxy asked for ----------------------------------------
-    def expect(self, kind: str, slide: Optional[int]) -> None:
+    def expect(self, kind: str, slide: Optional[int], request_id: Optional[str] = None) -> None:
         """Queue what the avatar is about to be asked to say (call it when the request goes out)."""
-        self._pending.append((kind, slide, self._clock()))
+        self._pending.append((kind, slide, self._clock(), request_id))
 
     def on_cancel_requested(self) -> None:
         """The browser sent ``response.cancel``: the responses in flight get no more captions."""
         for turn in self._responses.values():
             turn.cancelled = True
+        self._pending = deque((None, slide, created, request) for _, slide, created, request in self._pending)
 
     def on_qa_terminal(self) -> None:
         """A terminal question event: the visitor just acted, so the idle window restarts."""
@@ -578,12 +583,26 @@ class DemoSession:
         if self._pending:
             self._pending.popleft()
 
+    @staticmethod
+    def _request_id(evt: Dict[str, Any]) -> Optional[str]:
+        response = evt.get("response")
+        metadata = response.get("metadata") if isinstance(response, dict) else None
+        request = metadata.get("narration_request_id") if isinstance(metadata, dict) else None
+        return request if isinstance(request, str) else None
+
     def _created(self, evt: Dict[str, Any]) -> None:
         rid = self._response_id(evt)
-        if rid is not None and rid in self._responses:
+        if rid is not None and (rid in self._responses or rid in self._retired):
             return                               # a repeated event: the response is already bound
-        # Every response consumes one entry, even one whose id cannot be tracked.
-        kind, slide = (self._pending.popleft()[:2]) if self._pending else (None, None)
+        request = self._request_id(evt)
+        if request is not None:
+            pending = next((p for p in self._pending if p[3] == request), None)
+            if pending:
+                self._pending.remove(pending)
+            kind, slide = pending[:2] if pending else (None, None)
+        else:
+            # Older clients and server-owned Q&A still use FIFO.
+            kind, slide = self._pending.popleft()[:2] if self._pending else (None, None)
         if rid is not None:
             self._responses[rid] = _Turn(kind, slide, self._clock())
 
@@ -613,13 +632,21 @@ class DemoSession:
 
     def _done(self, evt: Dict[str, Any]) -> list[Dict[str, Any]]:
         rid = self._response_id(evt)
+        if rid is not None and rid in self._retired:
+            return []
+        if rid is not None:
+            self._retired.append(rid)
         turn = self._responses.pop(rid, None) if rid is not None else None
         if turn is None:
-            self._drop_oldest_pending()          # a response that was never bound
+            # An unbound legacy response may retire legacy work, never a newer tagged narration.
+            request = self._request_id(evt)
+            pending = next((p for p in self._pending if p[3] == request), None)
+            if pending is not None:
+                self._pending.remove(pending)
             return []
         now = self._clock()
         resp = evt.get("response")
-        if isinstance(resp, dict) and resp.get("status") == "completed":
+        if isinstance(resp, dict) and resp.get("status") == "completed" and not turn.cancelled:
             anchor = self._anchor(turn, now)
             self._audible_end = max(self._audible_end, anchor)
             if turn.kind == "narration" and turn.slide is not None:
@@ -672,7 +699,7 @@ class DemoSession:
         if self._responses:
             return True
         now = self._clock()
-        return any(now - asked_at < DEMO_PENDING_RESPONSE_SECONDS for _kind, _slide, asked_at in self._pending)
+        return any(now - asked_at < DEMO_PENDING_RESPONSE_SECONDS for _kind, _slide, asked_at, _request in self._pending)
 
     def idle_expired(self, qa_quiet: bool) -> bool:
         """True when the session should close with ``CLOSE_IDLE`` (contracts §4.5)."""
@@ -971,17 +998,19 @@ async def _demo_pump(
                 continue
             # The ack goes out before the request, so the browser sees demo.speaking before response.created.
             speaking = None
+            narration_request = None
             for note in to_client:
                 await client.send_json(note)
                 if note.get("type") == dp.MSG_SPEAKING:
                     speaking = note.get("slide")
+                    narration_request = note.get("request_id")
             if to_azure:
                 if _CANCEL_MESSAGE in to_azure:
                     state.on_cancel_requested()
                 on_locked = None
                 if speaking is not None:
-                    def on_locked(slide: int = speaking) -> None:
-                        state.expect("narration", slide)
+                    def on_locked(slide: int = speaking, request_id: Optional[str] = narration_request) -> None:
+                        state.expect("narration", slide, request_id)
                 await _send_all(azure, to_azure, on_locked=on_locked)
             for note in to_client:
                 if (note.get("type") == dp.MSG_NOTICE and note.get("code") == "empty_slide"
@@ -1250,6 +1279,10 @@ def sanitize_client_message(data: str) -> Optional[str]:
             msg = {"type": "response.create"}
             if isinstance(resp.get("modalities"), list):
                 msg["response"] = {"modalities": resp["modalities"]}
+            metadata = resp.get("metadata")
+            rid = metadata.get("narration_request_id") if isinstance(metadata, dict) else None
+            if isinstance(rid, str) and REQUEST_ID_RE.fullmatch(rid):
+                msg.setdefault("response", {})["metadata"] = {"narration_request_id": rid}
     elif msg_type == "conversation.item.create":
         item = msg.get("item")
         if not isinstance(item, dict) or item.get("role") not in {"user", None}:

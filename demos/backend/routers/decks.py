@@ -35,7 +35,8 @@ from services.demo_protocol import LIBRARY_UNAVAILABLE_DETAIL, PUBLIC_SLIDE_TEXT
 from services.pptx_parser import parse_pptx
 from services.podcast_models import audience_level_or_none
 from services.storage import PUBLIC_SAS_MINUTES, PresentationStore, StorageUnavailable, deck_title
-from services.translation import get_openai_client, translate_text
+from services.presenter_narration import PreparationError, prepare_narration
+from services.translation import get_openai_client
 from services.deck_search import DeckSlide, get_deck_search
 
 log = logging.getLogger(__name__)
@@ -458,7 +459,6 @@ def get_deck(
     )
 
 
-_TRANSLATE_CONCURRENCY = 4
 
 
 @router.post("/decks/{deck_id}/translate-notes", response_model=TranslateDeckNotesResponse)
@@ -493,59 +493,11 @@ async def translate_deck_notes_for(
     if not doc or doc.get("source") != "deck":
         raise HTTPException(status_code=404, detail="Deck not found")
 
-    result: dict[str, str] = {}
-    pending: list[tuple[int, str]] = []
-    for i, s in enumerate(doc.get("slides") or []):
-        if not isinstance(s, dict):
-            continue
-        notes = s.get("notes") or ""
-        if not notes.strip():
-            continue
-        idx = int(s.get("index", i))
-        cached = _cached_translations(s).get(lang)
-        if cached:
-            result[str(idx)] = cached
-        else:
-            pending.append((idx, notes))
-
-    if not pending:
-        return TranslateDeckNotesResponse(deck_id=deck_id, target_language=lang, translated_notes=result, cached=True)
-
-    if not cfg.openai_endpoint:
-        raise HTTPException(status_code=503, detail="Translation service not configured")
-    if charge is not None:
-        charge()
-    client = get_openai_client(cfg)
-    sem = asyncio.Semaphore(_TRANSLATE_CONCURRENCY)
-
-    async def _one(idx: int, text: str) -> tuple[int, str]:
-        async with sem:
-            out = await asyncio.to_thread(translate_text, client, text, lang, cfg.openai_chat_deployment)
-            return idx, out
-
     try:
-        fresh = dict(await asyncio.gather(*[_one(idx, text) for idx, text in pending]))
-    except Exception:
-        log.exception("Translating notes of deck %s to %s failed", deck_id, lang)
-        raise HTTPException(status_code=502, detail="Translation failed")
-    fresh = {k: v for k, v in fresh.items() if v and v.strip()}
-
-    # Re-read before writing so a concurrent publish/live-demo toggle is not lost.
-    latest = store.get_presentation(deck_id) or doc
-    for i, s in enumerate(latest.get("slides") or []):
-        if not isinstance(s, dict):
-            continue
-        idx = int(s.get("index", i))
-        if idx in fresh:
-            tn = s.get("translated_notes") if isinstance(s.get("translated_notes"), dict) else {}
-            tn[lang] = fresh[idx]
-            s["translated_notes"] = tn
-    try:
-        store.save_presentation(latest)
-    except Exception:
-        log.exception("Could not cache translated notes for deck %s", deck_id)
-    result.update({str(k): v for k, v in fresh.items()})
-    return TranslateDeckNotesResponse(deck_id=deck_id, target_language=lang, translated_notes=result, cached=False)
+        texts, cached = await prepare_narration(doc, lang, cfg, store, charge=charge)
+    except PreparationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return TranslateDeckNotesResponse(deck_id=deck_id, target_language=lang, translated_notes=texts, cached=cached)
 
 
 @router.post("/decks/{deck_id}/publish", response_model=DeckSummary)

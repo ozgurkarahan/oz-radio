@@ -289,6 +289,7 @@ export const DEMO_MSG = {
   // server → client (Azure Voice Live events are forwarded untouched next to these)
   PROXY_CONNECTED: 'proxy.connected',
   STARTED: 'demo.started',
+  PREPARING: 'demo.preparing',
   SPEAKING: 'demo.speaking',
   NOTICE: 'demo.notice',
   CAPTION: 'demo.caption',
@@ -337,7 +338,9 @@ export interface DemoStartedMessage {
   protocol?: number;
   slide_count?: number;
   idle_close_seconds?: number;
+  language?: string;
 }
+export interface DemoPreparingMessage { type: 'demo.preparing'; language: string; remaining_ms: number }
 export interface DemoSpeakingMessage {
   type: 'demo.speaking';
   slide: number;
@@ -405,7 +408,7 @@ export type DemoClientMessage =
   | { type: 'qa.commit' | 'qa.cancel' | 'qa.resume'; request_id: string };
 
 export type DemoServerMessage =
-  | DemoStartedMessage | DemoSpeakingMessage | DemoNoticeMessage | DemoCaptionMessage | DemoNarrationCompleteMessage
+  | DemoStartedMessage | DemoPreparingMessage | DemoSpeakingMessage | DemoNoticeMessage | DemoCaptionMessage | DemoNarrationCompleteMessage
   | DemoIdleMessage
   | QaReadyMessage | QaAcceptedMessage | QaTranscriptMessage | QaAnswerMessage | DemoQaErrorMessage | QaUnavailableMessage
   | DemoProxyErrorMessage | { type: 'proxy.connected'; message?: string };

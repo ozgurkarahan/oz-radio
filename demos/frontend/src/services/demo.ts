@@ -18,6 +18,7 @@ export interface DemoConfig {
   remaining_today?: number;
   qa: DemoQaConfig;
   loading: boolean;
+  languages?: string[];
 }
 
 const QA_OFF: DemoQaConfig = { enabled: false, max_questions: 0, max_audio_seconds: 15 };
@@ -41,6 +42,7 @@ function parseConfig(d: any): DemoConfig {
     session_seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : 180,
     remaining_today: typeof d?.remaining_today === 'number' ? d.remaining_today : undefined,
     qa: parseQa(d?.qa),
+    languages: Array.isArray(d?.languages) ? d.languages.filter((l: unknown): l is string => typeof l === 'string') : undefined,
     loading: false,
   };
 }
@@ -50,6 +52,7 @@ function fromBoot(boot: BootBlock): DemoConfig {
   return {
     enabled: boot.demo.enabled,
     session_seconds: boot.demo.session_seconds,
+    languages: boot.demo.languages,
     remaining_today: boot.demo.remaining_today ?? undefined,
     qa: boot.demo.qa.enabled
       ? { enabled: true, max_questions: boot.demo.qa.max_questions, max_audio_seconds: QA_OFF.max_audio_seconds }

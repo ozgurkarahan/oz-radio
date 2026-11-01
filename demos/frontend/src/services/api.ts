@@ -126,11 +126,12 @@ export interface TranslateNotesResponse {
   cached: boolean;
 }
 
-export async function translateNotes(presentationId: string, targetLanguage: string): Promise<TranslateNotesResponse> {
+export async function translateNotes(presentationId: string, targetLanguage: string, signal?: AbortSignal): Promise<TranslateNotesResponse> {
   const res = await fetch(`${API_BASE}/presentations/${presentationId}/translate-notes`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target_language: targetLanguage }),
+    signal,
   });
   if (!res.ok) throw new Error(`Failed to pre-translate notes: ${res.statusText}`);
   return res.json();
@@ -190,6 +191,7 @@ export async function agentChat(
   messages: AgentChatMessage[],
   presentationId?: string,
   slideIndex?: number,
+  language = 'en-US',
 ): Promise<AgentChatResponse> {
   const res = await fetch(`${API_BASE}/agent/chat`, {
     method: 'POST',
@@ -198,6 +200,7 @@ export async function agentChat(
       messages,
       presentation_id: presentationId,
       slide_index: slideIndex,
+      language,
     }),
   });
   if (!res.ok) throw new Error(`Agent chat failed: ${res.statusText}`);

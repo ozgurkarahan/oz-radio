@@ -26,6 +26,7 @@ export default function LiveCaptions({ view, announcement, lang, suppressed = fa
         data-kind={view?.kind}
         data-complete={view?.complete ? 'true' : undefined}
         data-slide={view?.slide ?? undefined}
+        dir="auto"
       >
         {text}
       </p>
